@@ -18,6 +18,7 @@ import type {
   DiceDifficulty,
   DiceRulesetId,
   StageEntry,
+  TableImageAttachment,
   TableMessage,
 } from '../types';
 
@@ -144,7 +145,64 @@ export async function handleTableRoutes(
     });
   }
 
-  // ---- Table OOC message + Channel Firewall + Auto-Act + Self-Edit + Stickers ----
+  // ---- Chat Image Upload (<project-dir>/assets/uploads/chat-*) ----
+  if (req.method === 'POST' && pathname === '/api/table/upload-image') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战模式下无法上传聊天图片' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const form = await req.formData();
+    const rawItems = form.getAll('files').length > 0 ? form.getAll('files') : form.getAll('file');
+    const uploadsDir = store.getUploadsDir();
+
+    const allowedExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+    const mimeByExt: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+    };
+    const MAX_FILES = 6;
+    const MAX_BYTES = 8 * 1024 * 1024;
+    const saved: TableImageAttachment[] = [];
+    const batchTs = Date.now();
+
+    for (let i = 0; i < rawItems.length && saved.length < MAX_FILES; i++) {
+      const item = rawItems[i];
+      if (!(item instanceof File)) continue;
+      if (item.size <= 0 || item.size > MAX_BYTES) {
+        return jsonResponse({ error: `图片「${item.name || '未命名'}」超过 8MB 上限或为空` }, 400);
+      }
+      const lowerName = (item.name || '').toLowerCase();
+      const rawExt = path.extname(lowerName);
+      const isRasterMime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(item.type || '');
+      if (!isRasterMime && !allowedExts.has(rawExt)) {
+        return jsonResponse(
+          { error: `仅支持 PNG / JPG / WebP / GIF 格式图片（收到：${item.name || item.type || '未知文件'}）` },
+          400
+        );
+      }
+      const ext = safeExtFromMime(item.type || '', item.name || '');
+      const fileName = `chat-${batchTs}-${saved.length}${ext}`;
+      const absPath = path.join(uploadsDir, fileName);
+      fs.writeFileSync(absPath, new Uint8Array(await item.arrayBuffer()));
+      const displayName = (item.name || '').trim() || `image-${saved.length + 1}${ext}`;
+      saved.push({
+        url: `/assets/uploads/${fileName}`,
+        name: displayName.slice(0, 80),
+        mimeType: mimeByExt[ext] || 'image/png',
+      });
+    }
+
+    if (saved.length === 0) {
+      return jsonResponse({ error: '请至少选择或粘贴一张有效图片' }, 400);
+    }
+
+    return jsonResponse({ images: saved });
+  }
+
+  // ---- Table OOC message + Channel Firewall + Auto-Act + Self-Edit + Stickers + Images ----
   if (req.method === 'POST' && pathname === '/api/table/message') {
     const store = ctx.projects.getStore();
     const body = (await req.json()) as {
@@ -154,6 +212,7 @@ export async function handleTableRoutes(
       aiPaused?: boolean;
       autoActStage?: boolean;
       sticker?: { url: string; name: string };
+      images?: TableImageAttachment[];
     };
     const camp = store.load();
     const ts = nowLabel();
@@ -161,9 +220,38 @@ export async function handleTableRoutes(
     const senderAgent = body.asRole === 'human_kp' ? getKpAgent(camp) : getHumanAgent(camp);
     const senderId = senderAgent?.id || 'pl-human';
     const displayText = (body.text || '').trim();
-    const effectivePromptText = body.sticker
-      ? `${displayText}${displayText ? ' ' : ''}[发送了表情包：${body.sticker.name}]`
-      : displayText;
+    const sanitizedImages: TableImageAttachment[] = Array.isArray(body.images)
+      ? body.images
+          .filter(
+            (img): img is TableImageAttachment =>
+              Boolean(img) &&
+              typeof img.url === 'string' &&
+              img.url.startsWith('/assets/') &&
+              !img.url.includes('..')
+          )
+          .slice(0, 6)
+          .map((img, idx) => ({
+            url: img.url,
+            name: (typeof img.name === 'string' && img.name.trim()
+              ? img.name.trim()
+              : `image-${idx + 1}`
+            ).slice(0, 80),
+            mimeType: typeof img.mimeType === 'string' ? img.mimeType : undefined,
+          }))
+      : [];
+
+    if (!displayText && !body.sticker && sanitizedImages.length === 0) {
+      return jsonResponse({ error: '消息内容、表情包与图片不能同时为空' }, 400);
+    }
+
+    const promptExtras: string[] = [];
+    if (body.sticker) promptExtras.push(`[发送了表情包：${body.sticker.name}]`);
+    if (sanitizedImages.length > 0) {
+      promptExtras.push(
+        `[附带图片（${sanitizedImages.length} 张）：${sanitizedImages.map((i) => i.name).join('、')}]`
+      );
+    }
+    const effectivePromptText = [displayText, ...promptExtras].filter(Boolean).join(' ');
 
     const userMsg: TableMessage = {
       id: `ooc-u-${Date.now()}`,
@@ -179,6 +267,7 @@ export async function handleTableRoutes(
       timestamp: ts,
       body: displayText,
       sticker: body.sticker,
+      images: sanitizedImages.length > 0 ? sanitizedImages : undefined,
       isWhisper: channelObj.kind !== 'main',
     };
     camp.tableMessages.push(userMsg);

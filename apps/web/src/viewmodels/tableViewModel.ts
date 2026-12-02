@@ -1,7 +1,13 @@
 import type { ObservableStore } from '../mvvm/observableStore';
 import { applyServerPayload, getHumanAgent, type AppModelState } from '../models/appStore';
 import type { CampaignRepository } from '../models/campaignRepository';
-import type { ChatChannel, PiAgentProfile, StickerItem, TableMessage } from '../types/trpg';
+import type {
+  ChatChannel,
+  PiAgentProfile,
+  StickerItem,
+  TableImageAttachment,
+  TableMessage,
+} from '../types/trpg';
 
 export type MentionSuggestion =
   | { kind: 'broadcast_all'; id: string; label: string; meta: string; rightMeta: string }
@@ -343,8 +349,10 @@ export interface TableViewModel {
   sendMessage: (
     text: string,
     channelId: string,
-    sticker?: { url: string; name: string }
+    sticker?: { url: string; name: string },
+    images?: TableImageAttachment[]
   ) => Promise<void>;
+  uploadChatImages: (files: File[] | FileList) => Promise<TableImageAttachment[]>;
   retryMessage: (messageId: string) => Promise<void>;
   requestChecks: (payload: RequestChecksInput) => Promise<void>;
   executeRoll: (rollId: string) => Promise<void>;
@@ -401,11 +409,21 @@ export function createTableViewModel(
     }
   };
 
+  const uploadChatImages = async (files: File[] | FileList): Promise<TableImageAttachment[]> => {
+    const res = await repo.uploadTableImages(files);
+    return res.images || [];
+  };
+
   const sendMessage = async (
     text: string,
     channelId: string,
-    sticker?: { url: string; name: string }
+    sticker?: { url: string; name: string },
+    images?: TableImageAttachment[]
   ): Promise<void> => {
+    const trimmed = text.trim();
+    const attachedImages = images && images.length > 0 ? images : undefined;
+    if (!trimmed && !sticker && !attachedImages) return;
+
     const state = store.getState();
     const asRole: 'human_kp' | 'human_pl' =
       state.userRole === 'human_kp' ? 'human_kp' : 'human_pl';
@@ -433,8 +451,9 @@ export function createTableViewModel(
             ? '主持人'
             : `控 ${sender?.boundPuppetName || '角色'}`,
         timestamp: ts,
-        body: text.trim(),
+        body: trimmed,
         sticker,
+        images: attachedImages,
         isWhisper: Boolean(ch && ch.kind !== 'main'),
       };
       store.setState((prev) =>
@@ -455,12 +474,13 @@ export function createTableViewModel(
 
     try {
       const res = await repo.sendTableMessage({
-        text,
+        text: trimmed,
         channel: channelId,
         asRole,
         aiPaused: state.aiPaused,
         autoActStage: state.userRole === 'human_pl' && state.controlMode === 'auto',
         sticker,
+        images: attachedImages,
       });
       store.setState({ campaign: res.campaign });
     } catch {
@@ -570,6 +590,7 @@ export function createTableViewModel(
     createChannel,
     deleteChannel,
     sendMessage,
+    uploadChatImages,
     retryMessage,
     requestChecks,
     executeRoll,

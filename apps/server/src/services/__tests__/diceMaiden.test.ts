@@ -988,4 +988,127 @@ describe('Human KP Check Requests, Parallel Batch Rolling & Decoupled Adjudicati
     expect(lastMsg.body).toContain('3 项权威判定结果');
     expect(finalCamp.stageEntries.length).toBe(initialStageCount);
   });
+
+  test('Chat image upload persists to assets/uploads + SQLite and injects multimodal ImageContent into AI Pi sessions', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tttrpge-chat-img-'));
+    tempDirs.push(tmpRoot);
+    initCampaignDirectory(tmpRoot, {
+      title: 'Chat Image Multimodal Test',
+      template: 'blank',
+      campaignId: 'chat-img-01',
+    });
+    const pm = new ProjectManager({ projectDir: tmpRoot });
+    const store = pm.getStore();
+    const camp = store.load();
+    const ai1 = camp.agents.find((a) => a.kind === 'ai_pl')!;
+    const mainCh = camp.channels.find((c) => c.id === 'main')!;
+
+    const mockRealtime = {
+      broadcastCampaign: () => {},
+      broadcastAgentActivity: () => {},
+    } as unknown as RealtimeHub;
+    let hub!: PiSessionHub;
+    const dm = new DiceMaidenService({ projects: pm, realtime: mockRealtime, getPiHub: () => hub });
+    hub = new PiSessionHub({
+      getStore: (pid) => pm.getStore(pid),
+      loadCampaign: (pid) => pm.getStore(pid).load(),
+      saveCampaign: (pid, c) => pm.getStore(pid).save(c),
+      broadcastCampaign: () => {},
+      broadcastActivity: () => {},
+      listStickers: () => [],
+      resolveStickerImage: () => undefined,
+      issueAuthoritativeRoll: (p) => dm.issueAuthoritativeRoll(p),
+      triggerStageReactions: async () => [],
+      performPuppet: async () => ({ swipes: [''], modelUsed: 'test', triggeredLoreIds: [] }),
+    });
+    const ctx = {
+      projects: pm,
+      realtime: mockRealtime,
+      diceMaiden: dm,
+      piHub: hub,
+      table: {
+        runTableMessageReactions: async () => {},
+      },
+    } as unknown as ServerContext;
+
+    // 1x1 transparent PNG bytes
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      'base64'
+    );
+
+    // 1. Spectator must be blocked from uploading chat images
+    const specForm = new FormData();
+    specForm.append('files', new File([pngBytes], 'forbidden.png', { type: 'image/png' }));
+    const specReq = new Request('http://127.0.0.1:3490/api/table/upload-image?role=spectator', {
+      method: 'POST',
+      body: specForm,
+    });
+    const specRes = await handleTableRoutes(specReq, new URL(specReq.url), ctx);
+    expect(specRes?.status).toBe(403);
+
+    // 2. Human PL uploads a PNG image -> saved in <projectDir>/assets/uploads/
+    const form = new FormData();
+    form.append('files', new File([pngBytes], 'lava-cliff.png', { type: 'image/png' }));
+    const upReq = new Request('http://127.0.0.1:3490/api/table/upload-image?role=human_pl', {
+      method: 'POST',
+      body: form,
+    });
+    const upRes = await handleTableRoutes(upReq, new URL(upReq.url), ctx);
+    expect(upRes?.status).toBe(200);
+    const upJson = (await upRes!.json()) as {
+      images: Array<{ url: string; name: string; mimeType?: string }>;
+    };
+    expect(upJson.images.length).toBe(1);
+    expect(upJson.images[0].url).toMatch(/^\/assets\/uploads\/chat-\d+-0\.png$/);
+    expect(upJson.images[0].name).toBe('lava-cliff.png');
+    const savedAbs = path.join(
+      store.getProjectDir(),
+      'assets',
+      upJson.images[0].url.replace(/^\/assets\//, '')
+    );
+    expect(fs.existsSync(savedAbs)).toBe(true);
+
+    // 3. Send image-only message (empty text) -> persisted in SQLite across fresh reload
+    const msgReq = new Request('http://127.0.0.1:3490/api/table/message?role=human_pl', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '',
+        channel: 'main',
+        asRole: 'human_pl',
+        aiPaused: true,
+        images: upJson.images,
+      }),
+    });
+    const msgRes = await handleTableRoutes(msgReq, new URL(msgReq.url), ctx);
+    expect(msgRes?.status).toBe(200);
+
+    const freshStore = new ProjectManager({ projectDir: tmpRoot }).getStore();
+    const reloaded = freshStore.load();
+    const imgMsg = reloaded.tableMessages.at(-1)!;
+    expect(imgMsg.body).toBe('');
+    expect(imgMsg.images?.length).toBe(1);
+    expect(imgMsg.images?.[0].url).toBe(upJson.images[0].url);
+
+    // 4. PiSessionHub builds native multimodal [TextContent, ImageContent] for AI vision models
+    const customContent = hub.buildTableCustomMessageContent(reloaded, freshStore, mainCh, imgMsg, {
+      viewerAgentId: ai1.id,
+      wakeToRespond: true,
+    });
+    expect(Array.isArray(customContent)).toBe(true);
+    const blocks = customContent as Array<{
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }>;
+    expect(blocks.length).toBe(2);
+    expect(blocks[0].type).toBe('text');
+    expect(blocks[0].text).toContain('lava-cliff.png');
+    expect(blocks[0].text).toContain('assets/uploads/chat-');
+    expect(blocks[1].type).toBe('image');
+    expect(blocks[1].mimeType).toBe('image/png');
+    expect(blocks[1].data).toBe(pngBytes.toString('base64'));
+  });
 });

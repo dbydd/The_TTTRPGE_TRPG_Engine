@@ -436,6 +436,7 @@ export async function decideAgentsToWake(params: {
       role: m.roleHint || m.authorKind,
       body: m.body,
       sticker: m.sticker?.name || null,
+      images: m.images?.length ? m.images.map((img) => img.name) : null,
     }));
 
   const batch = await runSystemOneBatch({
@@ -449,6 +450,7 @@ export async function decideAgentsToWake(params: {
         authorKind: latestMsg.authorKind,
         body: latestMsg.body,
         sticker: latestMsg.sticker?.name || null,
+        images: latestMsg.images?.length ? latestMsg.images.map((img) => img.name) : null,
       },
       recentMessages: recentMsgs,
     },

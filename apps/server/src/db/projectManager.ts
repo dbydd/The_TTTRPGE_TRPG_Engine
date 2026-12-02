@@ -649,6 +649,7 @@ export class ProjectStore {
         timestamp TEXT NOT NULL,
         body TEXT NOT NULL,
         sticker_json TEXT,
+        images_json TEXT,
         tool_trace_json TEXT,
         roll_json TEXT,
         stage_jump_id TEXT,
@@ -689,6 +690,7 @@ export class ProjectStore {
     `);
     for (const stmt of [
       'ALTER TABLE table_messages ADD COLUMN sticker_json TEXT;',
+      'ALTER TABLE table_messages ADD COLUMN images_json TEXT;',
       'ALTER TABLE table_messages ADD COLUMN failed INTEGER DEFAULT 0;',
       'ALTER TABLE table_messages ADD COLUMN retry_context_json TEXT;',
       'ALTER TABLE checkpoints ADD COLUMN parent_id TEXT;',
@@ -962,6 +964,7 @@ export class ProjectStore {
       timestamp: String(r.timestamp),
       body: String(r.body),
       sticker: r.sticker_json ? JSON.parse(String(r.sticker_json)) : undefined,
+      images: r.images_json ? JSON.parse(String(r.images_json)) : undefined,
       toolTrace: r.tool_trace_json ? JSON.parse(String(r.tool_trace_json)) : undefined,
       roll: r.roll_json ? JSON.parse(String(r.roll_json)) : undefined,
       stageJumpId: r.stage_jump_id ? String(r.stage_jump_id) : undefined,
@@ -1151,8 +1154,8 @@ export class ProjectStore {
       this.db.exec('DELETE FROM table_messages;');
       const insMsg = this.db.query(
         `INSERT INTO table_messages
-         (id, channel_id, author_id, author_name, author_avatar_url, author_kind, role_hint, timestamp, body, sticker_json, tool_trace_json, roll_json, stage_jump_id, is_whisper, failed, retry_context_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, channel_id, author_id, author_name, author_avatar_url, author_kind, role_hint, timestamp, body, sticker_json, images_json, tool_trace_json, roll_json, stage_jump_id, is_whisper, failed, retry_context_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const m of snapshot.tableMessages) {
         insMsg.run(
@@ -1166,6 +1169,7 @@ export class ProjectStore {
           m.timestamp,
           m.body,
           m.sticker ? JSON.stringify(m.sticker) : null,
+          m.images && m.images.length > 0 ? JSON.stringify(m.images) : null,
           m.toolTrace ? JSON.stringify(m.toolTrace) : null,
           m.roll ? JSON.stringify(m.roll) : null,
           m.stageJumpId ?? null,

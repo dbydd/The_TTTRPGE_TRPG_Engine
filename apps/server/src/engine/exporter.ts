@@ -129,6 +129,11 @@ export function exportCampaignLog(
   lines.push(`## 三、玩家桌边聊天室记录（OOC & 骰点）`);
   for (const msg of campaign.tableMessages.filter((m) => !m.isWhisper)) {
     lines.push(`- **[${msg.timestamp}] ${msg.authorName}**（${msg.roleHint || msg.channel}）：${msg.body}`);
+    if (msg.images && msg.images.length > 0) {
+      for (const img of msg.images) {
+        lines.push(`  - 🖼 ![${img.name}](${img.url})`);
+      }
+    }
     if (msg.roll) {
       const status = msg.roll.pending
         ? '待掷骰'

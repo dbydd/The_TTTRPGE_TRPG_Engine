@@ -23,6 +23,7 @@ import type {
   PuppetLLMConfig,
   StickerItem,
   StorageSummary,
+  TableImageAttachment,
   UserRole,
 } from '../types/trpg';
 
@@ -224,6 +225,29 @@ export const trpgApi = {
     }>;
   },
 
+  uploadTableImages: async (files: File[] | FileList) => {
+    const fd = new FormData();
+    for (let i = 0; i < files.length; i++) {
+      fd.append('files', files[i]);
+    }
+    const res = await fetch('/api/table/upload-image', {
+      method: 'POST',
+      headers: { 'X-TTTRPGE-Role': activeViewerRole },
+      body: fd,
+    });
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const parsed = (await res.json()) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        errMsg = (await res.text()) || errMsg;
+      }
+      throw new Error(errMsg);
+    }
+    return res.json() as Promise<{ images: TableImageAttachment[] }>;
+  },
+
   sendTableMessage: (payload: {
     text: string;
     channel: string;
@@ -231,6 +255,7 @@ export const trpgApi = {
     aiPaused?: boolean;
     autoActStage?: boolean;
     sticker?: { url: string; name: string };
+    images?: TableImageAttachment[];
   }) =>
     apiJson<{ campaign: CampaignSnapshot }>('/api/table/message', {
       method: 'POST',

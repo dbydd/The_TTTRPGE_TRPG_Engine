@@ -35,6 +35,7 @@ import type {
   PiAgentProfile,
   PuppetCard,
   StageEntry,
+  TableImageAttachment,
   TableMessage,
   ToolTraceStep,
 } from '../types';
@@ -644,15 +645,21 @@ export class PiSessionHub {
         name: 'post_table_message',
         label: '发送桌边聊天消息',
         description:
-          '向指定频道（主桌 main、私聊或群聊）公开发送一条聊天消息（可附带本地表情包）。这是你让其他玩家和人类看到你发言的唯一途径。',
-        promptSnippet: 'post_table_message: 向指定频道发送桌边聊天消息或表情包',
+          '向指定频道（主桌 main、私聊或群聊）公开发送一条聊天消息（可附带本地表情包或项目 assets/ 下的图片）。这是你让其他玩家和人类看到你发言的唯一途径。',
+        promptSnippet: 'post_table_message: 向指定频道发送桌边聊天消息、表情包或图片',
         parameters: Type.Object({
           channelId: Type.String({ description: '目标频道 ID，例如 main 或私聊/群聊的 channelId' }),
-          body: Type.String({ description: '要发送的口语化聊天内容（若只发表情包可留空字符串）' }),
+          body: Type.String({ description: '要发送的口语化聊天内容（若只发表情包或图片可留空字符串）' }),
           stickerName: Type.Optional(
             Type.String({
               description:
                 '可选：附带的表情包名称（内置：大成功! / 大失败... / 我直接莽了 / KP笑而不语 / 这规则有诈 / 理智归零；也可用 ls stickers 查看本团自定义表情包）',
+            })
+          ),
+          imagePaths: Type.Optional(
+            Type.Array(Type.String(), {
+              description:
+                '可选：附带项目 assets/ 下的本地图片路径数组（例如 ["assets/uploads/map-sketch.png"] 或 ["/assets/uploads/map-sketch.png"]，最多 4 张）',
             })
           ),
         }),
@@ -687,12 +694,38 @@ export class PiSessionHub {
             if (found) stickerObj = { name: found.name, url: found.url };
           }
 
+          const attachedImages: TableImageAttachment[] = [];
+          if (Array.isArray(params.imagePaths)) {
+            const assetsRoot = path.resolve(store.getProjectDir(), 'assets');
+            for (const rawPath of params.imagePaths.slice(0, 4)) {
+              const cleaned = String(rawPath || '').trim().replace(/^\/+/, '');
+              if (!cleaned.startsWith('assets/')) continue;
+              const relInAssets = cleaned.slice('assets/'.length);
+              const absPath = path.resolve(assetsRoot, relInAssets);
+              if (!absPath.startsWith(assetsRoot + path.sep) || !fs.existsSync(absPath)) continue;
+              const ext = path.extname(absPath).toLowerCase();
+              const mimeMap: Record<string, string> = {
+                '.png': 'image/png',
+                '.jpg': 'image/jpeg',
+                '.jpeg': 'image/jpeg',
+                '.webp': 'image/webp',
+                '.gif': 'image/gif',
+              };
+              if (!mimeMap[ext]) continue;
+              attachedImages.push({
+                url: `/assets/${relInAssets.replace(/\\/g, '/')}`,
+                name: path.basename(absPath),
+                mimeType: mimeMap[ext],
+              });
+            }
+          }
+
           const cleanBody = params.body
             .replace(new RegExp(`^(?:\\*{1,2})?${liveAgent.name}(?:\\s*[：:])\\s*(?:\\*{1,2})?\\s*`), '')
             .trim();
-          if (!cleanBody && !stickerObj) {
+          if (!cleanBody && !stickerObj && attachedImages.length === 0) {
             return {
-              content: [{ type: 'text', text: '消息内容和表情包不能同时为空。' }],
+              content: [{ type: 'text', text: '消息内容、表情包与图片不能同时为空。' }],
               details: {} as Record<string, unknown>,
               isError: true,
             };
@@ -717,6 +750,7 @@ export class PiSessionHub {
             isWhisper: ch.kind !== 'main',
             body: cleanBody,
             sticker: stickerObj,
+            images: attachedImages.length > 0 ? attachedImages : undefined,
             toolTrace: traces.length > 0 ? traces : undefined,
             retryContext: {
               promptText: managedRef.current?.currentRunPromptText || '',
@@ -730,7 +764,7 @@ export class PiSessionHub {
           managedRef.current?.currentRunPostedMessageIds.push(msgId);
           recordTrace(
             'post_table_message',
-            `向频道「${ch.name}」发送消息${stickerObj ? `并附带表情包「${stickerObj.name}」` : ''}`
+            `向频道「${ch.name}」发送消息${stickerObj ? `并附带表情包「${stickerObj.name}」` : ''}${attachedImages.length > 0 ? `并附带 ${attachedImages.length} 张图片` : ''}`
           );
 
           // Deliver this message as a CustomMessage into every OTHER AI member of the same channel (silent observation; outer orchestrator decides waking)
@@ -740,7 +774,7 @@ export class PiSessionHub {
             content: [
               {
                 type: 'text',
-                text: `已发送到频道「${ch.name}」(${ch.id})，消息 ID=${msgId}${stickerObj ? `，附带表情包「${stickerObj.name}」` : ''}。`,
+                text: `已发送到频道「${ch.name}」(${ch.id})，消息 ID=${msgId}${stickerObj ? `，附带表情包「${stickerObj.name}」` : ''}${attachedImages.length > 0 ? `，附带 ${attachedImages.length} 张图片` : ''}。`,
               },
             ],
             details: { messageId: msgId, channelId: ch.id } as Record<string, unknown>,
@@ -2090,8 +2124,9 @@ export class PiSessionHub {
       .map((m) => {
         const ch = camp.channels.find((c) => c.id === m.channel);
         const stk = m.sticker ? ` [表情包:${m.sticker.name}]` : '';
+        const imgs = m.images?.length ? ` [图片:${m.images.map((i) => i.name).join('、')}]` : '';
         const authorLabel = formatMessageAuthorForAi(camp, m, agent.id);
-        return `[${ch?.name || m.channel}(${m.channel})] ${authorLabel}：${m.body}${stk}`;
+        return `[${ch?.name || m.channel}(${m.channel})] ${authorLabel}：${m.body}${stk}${imgs}`;
       })
       .join('\n');
 
@@ -2463,6 +2498,52 @@ export class PiSessionHub {
   }
 
   /**
+   * Resolves a chat image attachment (`/assets/uploads/...` or project-relative path)
+   * into a native Pi `ImageContent` block (raster png/jpeg/webp/gif up to 6MB) + relPath hint.
+   */
+  private resolveMessageImageAttachment(
+    store: ProjectStore,
+    img: { url: string; name: string; mimeType?: string }
+  ): { relPath?: string; base64?: string; mimeType?: string } {
+    const rawUrl = (img.url || '').trim();
+    if (!rawUrl) return {};
+    let filePath: string | undefined;
+    let relPath: string | undefined;
+    if (rawUrl.startsWith('/assets/uploads/')) {
+      const fname = path.basename(decodeURIComponent(rawUrl.slice('/assets/uploads/'.length)));
+      relPath = `assets/uploads/${fname}`;
+      const candidate = path.join(store.projectDir, 'assets', 'uploads', fname);
+      if (fs.existsSync(candidate)) filePath = candidate;
+    } else if (rawUrl.startsWith('/assets/')) {
+      const cleaned = decodeURIComponent(rawUrl.slice('/assets/'.length)).replace(/\.\./g, '');
+      relPath = `assets/${cleaned}`;
+      const candidate = path.join(store.projectDir, 'assets', cleaned);
+      if (fs.existsSync(candidate)) filePath = candidate;
+    }
+    if (!filePath) return { relPath };
+
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+    };
+    const mimeType = mimeMap[ext] || (img.mimeType && img.mimeType.startsWith('image/') ? img.mimeType : undefined);
+    if (!mimeType || mimeType === 'image/svg+xml') return { relPath };
+    try {
+      const buf = fs.readFileSync(filePath);
+      if (buf.byteLength <= 6 * 1024 * 1024) {
+        return { relPath, base64: buf.toString('base64'), mimeType };
+      }
+    } catch {
+      // ignore read failure
+    }
+    return { relPath };
+  }
+
+  /**
    * Builds a clean, pronoun-safe CustomMessage payload for an incoming table message
    * (perspective-anchored to `viewerAgentId` so AI sessions NEVER mistake the human player named "你" for themselves).
    */
@@ -2474,6 +2555,10 @@ export class PiSessionHub {
     options?: { viewerAgentId?: string; wakeToRespond?: boolean }
   ): string | (TextContent | ImageContent)[] {
     const stickerImg = msg.sticker ? this.host.resolveStickerImage(store, msg.sticker) : undefined;
+    const resolvedImages = (msg.images || []).map((img) => ({
+      img,
+      resolved: this.resolveMessageImageAttachment(store, img),
+    }));
     const viewer = options?.viewerAgentId
       ? camp.agents.find((a) => a.id === options.viewerAgentId)
       : undefined;
@@ -2490,6 +2575,15 @@ export class PiSessionHub {
     const stickerMeta = msg.sticker
       ? `\n[附带表情包：「${msg.sticker.name}」${stickerImg?.caption ? `，画面描述：${stickerImg.caption}` : ''}]`
       : '';
+    const imagesMeta =
+      resolvedImages.length > 0
+        ? `\n[附带图片（${resolvedImages.length} 张）：${resolvedImages
+            .map(
+              ({ img, resolved }) =>
+                `「${img.name}」(${resolved.relPath ? `项目路径 ${resolved.relPath}，URL ${img.url}` : img.url})`
+            )
+            .join('、')}]`
+        : '';
     const wakeDirective =
       options?.wakeToRespond && viewer
         ? viewer.kind === 'kp'
@@ -2497,18 +2591,27 @@ export class PiSessionHub {
           : `\n---\n[OOC 唤醒提示] 以上是「${speakerLabel}」刚在桌边群 \`${ch.id}\` 发来的消息（非戏内对白，不是你发的）。请严格以 **AI 玩家「${viewer.name}」** 的 OOC 桌友身份决定是否调用 \`post_table_message(channelId="${ch.id}", ...)\` 讨论——**切勿入「${viewer.boundPuppetName}」的戏，谈论角色一律用第三人称，勿用戏内称呼喊真人/队友**；无需发言则直接结束本轮。`
         : '';
 
+    const emptyFallback =
+      resolvedImages.length > 0 ? '（发送了图片）' : '（发送了一张表情包）';
     const textHeader = [
       `[桌边玩家群（OOC，非戏内） · 频道「${ch.name}」(channelId=${ch.id}, 类型=${ch.kind}) · 模组沙盘：${camp.currentLocation} / 戏内 ${camp.currentTime} / 时钟 ${camp.clockProgress}/6]`,
       `本频道玩家：${membersList}`,
       `发言玩家：${speakerLabel}`,
-      `发言内容：${msg.body || '（发送了一张表情包）'}${pendingRollMeta}${stickerMeta}${wakeDirective}`,
+      `发言内容：${msg.body || emptyFallback}${pendingRollMeta}${stickerMeta}${imagesMeta}${wakeDirective}`,
     ].join('\n');
 
-    return stickerImg?.base64 && stickerImg.mimeType
-      ? [
-          { type: 'text', text: textHeader },
-          { type: 'image', data: stickerImg.base64, mimeType: stickerImg.mimeType },
-        ]
+    const imageBlocks: ImageContent[] = [];
+    if (stickerImg?.base64 && stickerImg.mimeType) {
+      imageBlocks.push({ type: 'image', data: stickerImg.base64, mimeType: stickerImg.mimeType });
+    }
+    for (const { resolved } of resolvedImages) {
+      if (resolved.base64 && resolved.mimeType) {
+        imageBlocks.push({ type: 'image', data: resolved.base64, mimeType: resolved.mimeType });
+      }
+    }
+
+    return imageBlocks.length > 0
+      ? [{ type: 'text', text: textHeader }, ...imageBlocks]
       : textHeader;
   }
 

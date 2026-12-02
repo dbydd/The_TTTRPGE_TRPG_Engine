@@ -279,6 +279,12 @@ export interface StickerItem {
   source: 'project' | 'builtin';
 }
 
+export interface TableImageAttachment {
+  url: string;
+  name: string;
+  mimeType?: string;
+}
+
 export interface TableMessage {
   id: string;
   channel: string;
@@ -290,6 +296,7 @@ export interface TableMessage {
   timestamp: string;
   body: string;
   sticker?: { url: string; name: string };
+  images?: TableImageAttachment[];
   toolTrace?: ToolTraceStep[];
   roll?: RollData;
   stageJumpId?: string;

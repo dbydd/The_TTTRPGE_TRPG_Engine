@@ -359,6 +359,16 @@ function createMockRepo(
         },
       };
     },
+    uploadTableImages: async (files: File[] | FileList) => {
+      record('uploadTableImages', files.length);
+      return {
+        images: Array.from(files).map((f, idx) => ({
+          url: `/assets/uploads/chat-mock-${idx}.png`,
+          name: f.name || `image-${idx + 1}.png`,
+          mimeType: f.type || 'image/png',
+        })),
+      };
+    },
     retryTableMessage: async (messageId: string) => {
       record('retryTableMessage', messageId);
       return { campaign: baseCampaign };
@@ -2107,5 +2117,51 @@ describe('Audit Remediation MVVM Persistence & Role Sync', () => {
     await canvasVM.discussMapPin(view.mapBoard.pins[0]);
     expect(calls.sendTableMessage?.length).toBe(1);
     expect(String((calls.sendTableMessage[0][0] as { text: string }).text)).toContain('旧铁环');
+  });
+
+  it('supports uploading chat images and sending image-only table messages optimistically', async () => {
+    const campaign = makeCampaign();
+    const store = createAppModelStore({ campaign });
+    let capturedImagesInOptimistic: number | undefined;
+    const { repo, calls } = createMockRepo(campaign, {
+      sendTableMessage: async (payload) => {
+        capturedImagesInOptimistic =
+          store.getState().campaign?.tableMessages.at(-1)?.images?.length;
+        return {
+          campaign: {
+            ...campaign,
+            tableMessages: [
+              ...campaign.tableMessages,
+              {
+                id: 'ooc-server-img',
+                channel: payload.channel,
+                authorId: 'pl-human',
+                authorName: '你',
+                authorKind: 'human_pl',
+                timestamp: '20:15',
+                body: payload.text,
+                images: payload.images,
+              },
+            ],
+          },
+        };
+      },
+    });
+    const tableVM = createTableViewModel(store, repo);
+
+    const fakeFile = new File([new Uint8Array([137, 80, 78, 71])], 'cliff-sketch.png', {
+      type: 'image/png',
+    });
+    const uploaded = await tableVM.uploadChatImages([fakeFile]);
+    expect(calls.uploadTableImages).toEqual([[1]]);
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0].url).toBe('/assets/uploads/chat-mock-0.png');
+
+    // Sending an image-only message (empty text) must succeed and render optimistically
+    await tableVM.sendMessage('   ', 'main', undefined, uploaded);
+    expect(capturedImagesInOptimistic).toBe(1);
+    const saved = store.getState().campaign?.tableMessages.at(-1);
+    expect(saved?.body).toBe('');
+    expect(saved?.images?.[0]?.name).toBe('cliff-sketch.png');
   });
 });

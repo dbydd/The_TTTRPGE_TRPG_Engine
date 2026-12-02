@@ -6676,3 +6676,225 @@ button:hover > .avatar-img {
   opacity: 1;
   background: rgba(255, 255, 255, 0.12);
 }
+
+/* ============================================================================
+   Chat Image Attachments, Composer Preview Strip & Lightbox Modal
+   ============================================================================ */
+.composer.is-drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+  background-color: rgba(223, 161, 43, 0.08);
+}
+
+.composer-drop-hint {
+  position: absolute;
+  inset: 6px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(12, 20, 17, 0.92);
+  border: 1.5px dashed var(--accent);
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.composer-image-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(14, 22, 19, 0.72);
+  border: 1px solid var(--border-subtle);
+}
+
+.composer-image-list {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.composer-image-chip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 68px;
+}
+
+.composer-image-preview-btn {
+  width: 68px;
+  height: 54px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  overflow: hidden;
+  background: #0b110f;
+  cursor: pointer;
+}
+
+.composer-image-preview-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.composer-image-remove {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(18, 24, 22, 0.94);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+}
+
+.composer-image-remove:hover {
+  background: var(--hazard);
+  color: #fff;
+}
+
+.composer-image-name {
+  width: 100%;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-image-tip {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.composer-image-error {
+  font-size: 11.5px;
+  color: var(--hazard);
+}
+
+.ooc-images-grid {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+  gap: 8px;
+  max-width: 440px;
+}
+
+.ooc-images-grid.is-single {
+  grid-template-columns: minmax(0, 320px);
+}
+
+.ooc-image-thumb-btn {
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(9, 14, 12, 0.85);
+  cursor: zoom-in;
+  display: block;
+  transition: border-color var(--t-fast) var(--ease-out), transform var(--t-fast) var(--ease-out);
+}
+
+.ooc-image-thumb-btn:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.ooc-image-thumb {
+  width: 100%;
+  max-height: 240px;
+  object-fit: cover;
+  display: block;
+}
+
+.ooc-images-grid.is-single .ooc-image-thumb {
+  max-height: 300px;
+  object-fit: contain;
+  background: rgba(9, 14, 12, 0.65);
+}
+
+.ooc-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(4, 8, 7, 0.86);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.ooc-lightbox-panel {
+  max-width: 92vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.ooc-lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ooc-lightbox-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46vw;
+}
+
+.ooc-lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ooc-lightbox-body {
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #080d0b;
+  overflow: auto;
+}
+
+.ooc-lightbox-body img {
+  max-width: 86vw;
+  max-height: 76vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 4px;
+  display: block;
+}

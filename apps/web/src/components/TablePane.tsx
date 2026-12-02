@@ -6,7 +6,10 @@ import {
   ChevronDown,
   ChevronRight,
   Dices,
+  ExternalLink,
+  ImagePlus,
   Loader2,
+  Map as MapIcon,
   Plus,
   Radio,
   RotateCcw,
@@ -18,13 +21,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { CheckModifier, DiceDifficulty, StickerItem } from '../types/trpg';
+import type { CheckModifier, DiceDifficulty, StickerItem, TableImageAttachment } from '../types/trpg';
 import {
   applyMentionChoice,
   computeMentionPopoverState,
   deriveTableViewState,
   dismissMentionPopover,
   useAppSelector,
+  useCanvasViewModel,
   useTableViewModel,
   useWorkspaceViewModel,
   type MentionSuggestion,
@@ -33,6 +37,7 @@ import { RichMarkdown } from './RichMarkdown';
 
 export const TablePane: React.FC = () => {
   const tableVM = useTableViewModel();
+  const canvasVM = useCanvasViewModel();
   const workspaceVM = useWorkspaceViewModel();
   const state = useAppSelector((s) => ({
     campaign: s.campaign,
@@ -75,6 +80,15 @@ export const TablePane: React.FC = () => {
   const [stickers, setStickers] = useState<StickerItem[]>([]);
   const [stickersDir, setStickersDir] = useState('');
   const [uploadingSticker, setUploadingSticker] = useState(false);
+
+  // Chat image attachments (picker / Cmd+V paste / drag-and-drop) + Lightbox
+  const [pendingImages, setPendingImages] = useState<TableImageAttachment[]>([]);
+  const [uploadingImages, setUploadingImages] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDragOverComposer, setIsDragOverComposer] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<TableImageAttachment | null>(null);
+  const [settingMapBg, setSettingMapBg] = useState(false);
+  const chatImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
@@ -178,6 +192,15 @@ export const TablePane: React.FC = () => {
     setDiceActionMode(state.userRole === 'human_kp' ? 'request' : 'roll');
   }, [state.userRole]);
 
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxImage]);
+
   if (!state.campaign) return null;
 
   const { campaign, userRole, aiPaused, freeChatRunning, isBusy } = state;
@@ -277,20 +300,124 @@ export const TablePane: React.FC = () => {
     setOpenTraces((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const handleAttachImageFiles = async (rawFiles: File[] | FileList | null) => {
+    if (!rawFiles || rawFiles.length === 0 || userRole === 'spectator') return;
+    const imageFiles = Array.from(rawFiles).filter(
+      (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name)
+    );
+    if (imageFiles.length === 0) {
+      setUploadError('仅支持上传 PNG / JPG / WebP / GIF 格式图片');
+      return;
+    }
+    const remaining = Math.max(0, 6 - pendingImages.length);
+    if (remaining === 0) {
+      setUploadError('单条消息最多附带 6 张图片');
+      return;
+    }
+    setUploadError(null);
+    setUploadingImages(true);
+    try {
+      const uploaded = await tableVM.uploadChatImages(imageFiles.slice(0, remaining));
+      if (uploaded.length > 0) {
+        setPendingImages((prev) => [...prev, ...uploaded].slice(0, 6));
+      }
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : '图片上传失败，请重试');
+    } finally {
+      setUploadingImages(false);
+    }
+  };
+
+  const handleChatImageInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    await handleAttachImageFiles(files);
+    e.target.value = '';
+  };
+
+  const handleComposerPaste: React.ClipboardEventHandler<HTMLTextAreaElement> = (e) => {
+    if (userRole === 'spectator') return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const pastedImages: File[] = [];
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i];
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) pastedImages.push(f);
+        }
+      }
+    }
+    if (pastedImages.length === 0 && dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const f = dt.files[i];
+        if (f.type.startsWith('image/')) pastedImages.push(f);
+      }
+    }
+    if (pastedImages.length > 0) {
+      const hasPlainText = Boolean(dt.getData('text/plain')?.trim());
+      if (!hasPlainText) e.preventDefault();
+      void handleAttachImageFiles(pastedImages);
+    }
+  };
+
+  const handleComposerDragOver: React.DragEventHandler<HTMLDivElement> = (e) => {
+    if (userRole === 'spectator') return;
+    if (Array.from(e.dataTransfer.types || []).includes('Files')) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (!isDragOverComposer) setIsDragOverComposer(true);
+    }
+  };
+
+  const handleComposerDragLeave: React.DragEventHandler<HTMLDivElement> = (e) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDragOverComposer(false);
+    }
+  };
+
+  const handleComposerDrop: React.DragEventHandler<HTMLDivElement> = (e) => {
+    setIsDragOverComposer(false);
+    if (userRole === 'spectator') return;
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      void handleAttachImageFiles(files);
+    }
+  };
+
+  const handleRemovePendingImage = (idx: number) => {
+    setPendingImages((prev) => prev.filter((_, i) => i !== idx));
+    setUploadError(null);
+  };
+
   const handleSend = () => {
     const trimmed = draft.trim();
-    if (!trimmed || isBusy || !currentChannel) return;
-    void tableVM.sendMessage(trimmed, currentChannel.id);
+    if ((!trimmed && pendingImages.length === 0) || isBusy || uploadingImages || !currentChannel) {
+      return;
+    }
+    const attached = pendingImages.length > 0 ? [...pendingImages] : undefined;
+    void tableVM.sendMessage(trimmed, currentChannel.id, undefined, attached);
     setDraft('');
+    setPendingImages([]);
+    setUploadError(null);
   };
 
   const handleSendSticker = (stk: StickerItem) => {
-    if (isBusy || !currentChannel) return;
-    void tableVM.sendMessage(draft.trim(), currentChannel.id, {
-      url: stk.url,
-      name: stk.name,
-    });
+    if (isBusy || uploadingImages || !currentChannel) return;
+    const attached = pendingImages.length > 0 ? [...pendingImages] : undefined;
+    void tableVM.sendMessage(
+      draft.trim(),
+      currentChannel.id,
+      {
+        url: stk.url,
+        name: stk.name,
+      },
+      attached
+    );
     setDraft('');
+    setPendingImages([]);
+    setUploadError(null);
     setStickerOpen(false);
   };
 
@@ -652,6 +779,29 @@ export const TablePane: React.FC = () => {
                       />
                     )}
 
+                    {msg.images && msg.images.length > 0 && (
+                      <div
+                        className={`ooc-images-grid ${msg.images.length === 1 ? 'is-single' : ''}`}
+                      >
+                        {msg.images.map((img, idx) => (
+                          <button
+                            key={`${msg.id}-img-${idx}`}
+                            type="button"
+                            className="ooc-image-thumb-btn"
+                            onClick={() => setLightboxImage(img)}
+                            title={`点击查看大图：${img.name}`}
+                          >
+                            <img
+                              className="ooc-image-thumb"
+                              src={img.url}
+                              alt={img.name}
+                              loading="lazy"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     {msg.roll && (() => {
                       const r = msg.roll;
                       const isSecretRedacted = Boolean(r.secret && !r.pending);
@@ -875,7 +1025,18 @@ export const TablePane: React.FC = () => {
         </div>
       </div>
 
-      <div className="composer composer-relative">
+      <div
+        className={`composer composer-relative ${isDragOverComposer ? 'is-drag-over' : ''}`}
+        onDragOver={handleComposerDragOver}
+        onDragLeave={handleComposerDragLeave}
+        onDrop={handleComposerDrop}
+      >
+        {isDragOverComposer && (
+          <div className="composer-drop-hint" aria-live="polite">
+            <ImagePlus size={16} />
+            <span>松开鼠标即可附带图片发送（AI 队友可直接识图）</span>
+          </div>
+        )}
         {/* @Mention & @all![exclude] Autocomplete Popover */}
         {mentionPopover.isOpen && (
           <div
@@ -1303,6 +1464,36 @@ export const TablePane: React.FC = () => {
               <Smile size={14} />
               表情包
             </button>
+            {userRole !== 'spectator' && (
+              <>
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => chatImageInputRef.current?.click()}
+                  disabled={uploadingImages || pendingImages.length >= 6}
+                  title="选择本地图片发送（也可直接在输入框按 Cmd/Ctrl+V 粘贴截图，或拖图到此区域）"
+                >
+                  {uploadingImages ? (
+                    <Loader2 size={14} className="spin-icon" />
+                  ) : (
+                    <ImagePlus size={14} />
+                  )}
+                  {uploadingImages
+                    ? '传图中...'
+                    : pendingImages.length > 0
+                      ? `图片 (${pendingImages.length}/6)`
+                      : '图片'}
+                </button>
+                <input
+                  ref={chatImageInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  multiple
+                  hidden
+                  onChange={handleChatImageInputChange}
+                />
+              </>
+            )}
             <button
               type="button"
               className="btn-text"
@@ -1341,6 +1532,46 @@ export const TablePane: React.FC = () => {
           )}
         </div>
 
+        {userRole !== 'spectator' && (pendingImages.length > 0 || uploadError) && (
+          <div className="composer-image-strip">
+            {pendingImages.length > 0 && (
+              <div className="composer-image-list">
+                {pendingImages.map((img, idx) => (
+                  <div key={`${img.url}-${idx}`} className="composer-image-chip">
+                    <button
+                      type="button"
+                      className="composer-image-preview-btn"
+                      onClick={() => setLightboxImage(img)}
+                      title={`预览：${img.name}`}
+                    >
+                      <img src={img.url} alt={img.name} />
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-image-remove"
+                      onClick={() => handleRemovePendingImage(idx)}
+                      aria-label={`移除图片 ${img.name}`}
+                      title="移除"
+                    >
+                      <X size={11} />
+                    </button>
+                    <span className="composer-image-name" title={img.name}>
+                      {img.name}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {uploadError ? (
+              <div className="composer-image-error">{uploadError}</div>
+            ) : (
+              <div className="composer-image-tip">
+                已附带 {pendingImages.length} 张图 · 支持多图、Cmd/Ctrl+V 粘贴截图与拖拽 · AI 可直接识图
+              </div>
+            )}
+          </div>
+        )}
+
         {userRole !== 'spectator' && (
           <div className="composer-input-wrap">
             <textarea
@@ -1352,6 +1583,7 @@ export const TablePane: React.FC = () => {
                 setDraft(e.target.value);
                 setCursorPos(e.target.selectionStart ?? e.target.value.length);
               }}
+              onPaste={handleComposerPaste}
               onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
               onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
               onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
@@ -1363,7 +1595,7 @@ export const TablePane: React.FC = () => {
               type="button"
               className="btn-primary"
               onClick={handleSend}
-              disabled={!draft.trim() || isBusy}
+              disabled={(!draft.trim() && pendingImages.length === 0) || isBusy || uploadingImages}
             >
               <Send size={14} />
               {isBusy ? '思考中' : '发送'}
@@ -1502,6 +1734,67 @@ export const TablePane: React.FC = () => {
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {lightboxImage && (
+        <div
+          className="ooc-lightbox-backdrop"
+          onClick={() => setLightboxImage(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`图片预览：${lightboxImage.name}`}
+        >
+          <div className="ooc-lightbox-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="ooc-lightbox-head">
+              <span className="ooc-lightbox-title" title={lightboxImage.name}>
+                {lightboxImage.name}
+              </span>
+              <div className="ooc-lightbox-actions">
+                {userRole !== 'spectator' && (
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    disabled={settingMapBg}
+                    onClick={async () => {
+                      setSettingMapBg(true);
+                      try {
+                        await canvasVM.updateMapBoard({ backgroundUrl: lightboxImage.url });
+                        canvasVM.setActiveTab('map');
+                        setLightboxImage(null);
+                      } finally {
+                        setSettingMapBg(false);
+                      }
+                    }}
+                    title="将此图片直接设为右侧探索地图的底图并切换到地图标签页"
+                  >
+                    <MapIcon size={13} />
+                    {settingMapBg ? '挂载中...' : '设为地图底图'}
+                  </button>
+                )}
+                <a
+                  className="btn-text"
+                  href={lightboxImage.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <ExternalLink size={13} />
+                  原图
+                </a>
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => setLightboxImage(null)}
+                  aria-label="关闭预览"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="ooc-lightbox-body">
+              <img src={lightboxImage.url} alt={lightboxImage.name} />
             </div>
           </div>
         </div>
