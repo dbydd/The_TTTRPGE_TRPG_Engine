@@ -2164,4 +2164,32 @@ describe('Audit Remediation MVVM Persistence & Role Sync', () => {
     expect(saved?.body).toBe('');
     expect(saved?.images?.[0]?.name).toBe('cliff-sketch.png');
   });
+
+  it('safely normalizes AI-written partial mapBoard pins/labels/strokes without tags or metadata', () => {
+    const partialBoard = {
+      title: '红崖局部舆图',
+      backgroundUrl: '/assets/uploads/red-cliff-board.png',
+      width: 1200,
+      height: 800,
+      pins: [
+        // Mirrors minimal pin JSON written directly by KP AI to map/board.json
+        { id: 'pin-ai-1', x: 425, y: 169, label: '背阴岩肩（当前）', color: '#9de1b8' },
+      ],
+      strokes: [{ id: 'stk-bad', points: [{ x: 1, y: 2 }] }],
+      labels: [{ id: 'lbl-ai-1', x: 300, y: 200, text: '铁环' }],
+    } as unknown as CampaignSnapshot['mapBoard'];
+
+    const campaign = makeCampaign({ mapBoard: partialBoard });
+    const store = createAppModelStore({ campaign });
+    const view = deriveCanvasViewState(store.getState());
+
+    expect(view.mapBoard.pins).toHaveLength(1);
+    expect(view.mapBoard.pins[0].tags).toEqual([]);
+    expect(view.mapBoard.pins[0].visibility).toBe('all');
+    expect(view.mapBoard.pins[0].authorName).toBe('KP');
+    expect(view.mapBoard.strokes).toEqual([]);
+    expect(view.mapBoard.labels).toHaveLength(1);
+    expect(view.mapBoard.labels[0].color).toBe('#dfa12b');
+    expect(view.allMapTags).toEqual([]);
+  });
 });

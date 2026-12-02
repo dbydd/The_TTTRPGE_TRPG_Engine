@@ -16,8 +16,13 @@ bun "$REPO_ROOT/scripts/build-cli.ts"
 echo "[3/3] Installing self-contained CLI bundle to $INSTALL_DIR and linking into $BIN_DIR/tttrpge..."
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
 rm -rf "$INSTALL_DIR/web" "$INSTALL_DIR/stickers"
-cp "$REPO_ROOT/dist/tttrpge" "$INSTALL_DIR/tttrpge"
-chmod +x "$INSTALL_DIR/tttrpge"
+# Atomic replace with fresh inode so macOS arm64 code-signing cache never SIGKILLs an in-place overwritten binary
+cp "$REPO_ROOT/dist/tttrpge" "$INSTALL_DIR/tttrpge.tmp.$$"
+chmod +x "$INSTALL_DIR/tttrpge.tmp.$$"
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$INSTALL_DIR/tttrpge.tmp.$$" >/dev/null 2>&1 || true
+fi
+mv -f "$INSTALL_DIR/tttrpge.tmp.$$" "$INSTALL_DIR/tttrpge"
 cp -R "$REPO_ROOT/apps/web/dist" "$INSTALL_DIR/web"
 cp -R "$REPO_ROOT/apps/server/data/assets/stickers" "$INSTALL_DIR/stickers"
 

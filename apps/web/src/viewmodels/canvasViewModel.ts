@@ -42,6 +42,58 @@ export function deriveCanvasViewState(
   const fallbackWidth = Math.max(1200, ...zones.map((z) => z.x + z.w + 80));
   const fallbackHeight = Math.max(780, ...zones.map((z) => z.y + z.h + 80));
   const rawBoard = state.campaign?.mapBoard;
+  const safePins: MapPin[] = Array.isArray(rawBoard?.pins)
+    ? rawBoard.pins
+        .filter((p): p is MapPin => Boolean(p && typeof p === 'object'))
+        .map((p, idx) => ({
+          ...p,
+          id: p.id || `pin-${idx + 1}`,
+          x: Number.isFinite(p.x) ? p.x : 120,
+          y: Number.isFinite(p.y) ? p.y : 120,
+          label: p.label || `图钉 #${idx + 1}`,
+          tags: Array.isArray(p.tags)
+            ? p.tags.map((t) => String(t ?? '').trim()).filter(Boolean)
+            : [],
+          color: p.color || '#dfa12b',
+          authorId: p.authorId || 'kp-core',
+          authorName: p.authorName || 'KP',
+          authorRole: p.authorRole || 'kp',
+          visibility: p.visibility === 'kp_only' ? 'kp_only' : 'all',
+          createdAt: p.createdAt || '',
+          updatedAt: p.updatedAt || '',
+        }))
+    : [];
+  const safeStrokes = Array.isArray(rawBoard?.strokes)
+    ? rawBoard.strokes
+        .filter((s) => Boolean(s && typeof s === 'object' && Array.isArray(s.points) && s.points.length >= 2))
+        .map((s, idx) => ({
+          ...s,
+          id: s.id || `stroke-${idx + 1}`,
+          color: s.color || '#dfa12b',
+          width: Number.isFinite(s.width) ? s.width : 3,
+          authorId: s.authorId || 'kp-core',
+          authorName: s.authorName || 'KP',
+          visibility: s.visibility === 'kp_only' ? ('kp_only' as const) : ('all' as const),
+          createdAt: s.createdAt || '',
+        }))
+    : [];
+  const safeLabels: MapTextLabel[] = Array.isArray(rawBoard?.labels)
+    ? rawBoard.labels
+        .filter((l): l is MapTextLabel => Boolean(l && typeof l === 'object'))
+        .map((l, idx) => ({
+          ...l,
+          id: l.id || `label-${idx + 1}`,
+          x: Number.isFinite(l.x) ? l.x : 120,
+          y: Number.isFinite(l.y) ? l.y : 120,
+          text: l.text || '标注',
+          color: l.color || '#dfa12b',
+          authorId: l.authorId || 'kp-core',
+          authorName: l.authorName || 'KP',
+          visibility: l.visibility === 'kp_only' ? 'kp_only' : 'all',
+          createdAt: l.createdAt || '',
+        }))
+    : [];
+
   const mapBoard: MapBoardData = {
     title: rawBoard?.title || (state.campaign?.title ? `${state.campaign.title} · 交互舆图` : '交互探索地图'),
     backgroundUrl: rawBoard?.backgroundUrl || '',
@@ -50,9 +102,9 @@ export function deriveCanvasViewState(
     height: rawBoard?.height || fallbackHeight,
     showGrid: rawBoard?.showGrid ?? true,
     showZones: rawBoard?.showZones ?? true,
-    pins: rawBoard?.pins ?? [],
-    strokes: rawBoard?.strokes ?? [],
-    labels: rawBoard?.labels ?? [],
+    pins: safePins,
+    strokes: safeStrokes,
+    labels: safeLabels,
   };
 
   const tagSet = new Set<string>();

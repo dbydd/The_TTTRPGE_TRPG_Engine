@@ -188,7 +188,7 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
 
   const visiblePins = useMemo(() => {
     if (!activeTagFilter) return board.pins;
-    return board.pins.filter((p) => p.tags.includes(activeTagFilter));
+    return board.pins.filter((p) => (p.tags || []).includes(activeTagFilter));
   }, [board.pins, activeTagFilter]);
 
   useEffect(() => {
@@ -513,19 +513,20 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
 
   const handleAddPinTag = async (rawTag: string) => {
     if (!selectedPin) return;
+    const currentTags = selectedPin.tags || [];
     const tag = rawTag.trim().replace(/^#/, '');
-    if (!tag || selectedPin.tags.includes(tag)) {
+    if (!tag || currentTags.includes(tag)) {
       setPinTagInput('');
       return;
     }
-    await canvasVM.updateMapPin(selectedPin.id, { tags: [...selectedPin.tags, tag] });
+    await canvasVM.updateMapPin(selectedPin.id, { tags: [...currentTags, tag] });
     setPinTagInput('');
   };
 
   const handleRemovePinTag = async (tag: string) => {
     if (!selectedPin) return;
     await canvasVM.updateMapPin(selectedPin.id, {
-      tags: selectedPin.tags.filter((t) => t !== tag),
+      tags: (selectedPin.tags || []).filter((t) => t !== tag),
     });
   };
 
@@ -1013,9 +1014,11 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
             })}
 
           {/* Saved Freehand / Route Strokes */}
-          {board.strokes.map((stk) => {
-            const ptsStr = stk.points.map((p) => `${p.x},${p.y}`).join(' ');
-            const mid = stk.points[Math.floor(stk.points.length / 2)];
+          {(board.strokes || []).map((stk) => {
+            const pts = stk.points || [];
+            if (pts.length < 2) return null;
+            const ptsStr = pts.map((p) => `${p.x},${p.y}`).join(' ');
+            const mid = pts[Math.floor(pts.length / 2)];
             return (
               <g key={stk.id}>
                 <polyline
@@ -1125,9 +1128,9 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
               <div className="imap-pin-caption">
                 {pin.visibility === 'kp_only' && <Lock size={10} />}
                 <span>{pin.label}</span>
-                {pin.tags.length > 0 && (
+                {(pin.tags || []).length > 0 && (
                   <span className="imap-pin-mini-tags">
-                    {pin.tags.slice(0, 2).map((t) => `#${t}`).join(' ')}
+                    {(pin.tags || []).slice(0, 2).map((t) => `#${t}`).join(' ')}
                   </span>
                 )}
               </div>
@@ -1274,7 +1277,7 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
             {/* Tag chips + add tag */}
             <div className="imap-tags-editor">
               <div className="imap-tags-list">
-                {selectedPin.tags.map((tag) => (
+                {(selectedPin.tags || []).map((tag) => (
                   <span key={tag} className="imap-tag-pill">
                     #{tag}
                     {!isReadOnly && (
@@ -1317,7 +1320,7 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
                     </button>
                   </div>
                   <div className="imap-quick-tags">
-                    {QUICK_TAGS.filter((t) => !selectedPin.tags.includes(t)).map((qt) => (
+                    {QUICK_TAGS.filter((t) => !(selectedPin.tags || []).includes(t)).map((qt) => (
                       <button
                         key={qt}
                         type="button"
@@ -1614,8 +1617,8 @@ export const InteractiveMapBoard: React.FC<InteractiveMapBoardProps> = ({
                     >
                       <span style={{ color: p.color }}>{glyphForIcon(p.icon)}</span>
                       <span className="imap-pin-list-title">{p.label}</span>
-                      {p.tags.length > 0 && (
-                        <span className="stage-speaker-meta">#{p.tags[0]}</span>
+                      {(p.tags || []).length > 0 && (
+                        <span className="stage-speaker-meta">#{(p.tags || [])[0]}</span>
                       )}
                     </button>
                   ))}

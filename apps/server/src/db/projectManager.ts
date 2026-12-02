@@ -13,6 +13,10 @@ import type {
   DirectorFrameSnapshot,
   LoreEntry,
   MapBoardData,
+  MapPin,
+  MapPinIcon,
+  MapStroke,
+  MapTextLabel,
   MapZone,
   ModelRoutingConfig,
   PiAgentProfile,
@@ -145,6 +149,17 @@ export function createDefaultMapBoard(zones: MapZone[], title?: string): MapBoar
   };
 }
 
+const VALID_PIN_ICONS = new Set<MapPinIcon>([
+  'pin',
+  'flag',
+  'skull',
+  'star',
+  'eye',
+  'camp',
+  'quest',
+  'note',
+]);
+
 export function normalizeMapBoard(
   raw: Partial<MapBoardData> | null | undefined,
   zones: MapZone[],
@@ -152,6 +167,91 @@ export function normalizeMapBoard(
 ): MapBoardData {
   const base = createDefaultMapBoard(zones, title);
   if (!raw || typeof raw !== 'object') return base;
+  const nowIso = new Date().toISOString();
+
+  const pins: MapPin[] = Array.isArray(raw.pins)
+    ? (raw.pins as unknown[])
+        .filter((p): p is Partial<MapPin> => Boolean(p && typeof p === 'object'))
+        .map((p, idx): MapPin => ({
+          id: typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `pin-auto-${idx + 1}`,
+          x: typeof p.x === 'number' && Number.isFinite(p.x) ? Math.round(p.x) : 120,
+          y: typeof p.y === 'number' && Number.isFinite(p.y) ? Math.round(p.y) : 120,
+          label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : `图钉 #${idx + 1}`,
+          note: typeof p.note === 'string' && p.note.trim() ? p.note : undefined,
+          tags: Array.isArray(p.tags)
+            ? p.tags.map((t) => String(t ?? '').trim()).filter(Boolean)
+            : [],
+          color: typeof p.color === 'string' && p.color.trim() ? p.color.trim() : '#dfa12b',
+          icon:
+            typeof p.icon === 'string' && VALID_PIN_ICONS.has(p.icon as MapPinIcon)
+              ? (p.icon as MapPinIcon)
+              : 'pin',
+          authorId: typeof p.authorId === 'string' && p.authorId.trim() ? p.authorId : 'kp-core',
+          authorName: typeof p.authorName === 'string' && p.authorName.trim() ? p.authorName : 'KP',
+          authorRole:
+            p.authorRole === 'kp' || p.authorRole === 'pl' || p.authorRole === 'ai'
+              ? p.authorRole
+              : 'kp',
+          visibility: p.visibility === 'kp_only' ? 'kp_only' : 'all',
+          linkedZoneId: typeof p.linkedZoneId === 'string' ? p.linkedZoneId : undefined,
+          createdAt: typeof p.createdAt === 'string' && p.createdAt ? p.createdAt : nowIso,
+          updatedAt: typeof p.updatedAt === 'string' && p.updatedAt ? p.updatedAt : nowIso,
+        }))
+    : [];
+
+  const strokes: MapStroke[] = Array.isArray(raw.strokes)
+    ? (raw.strokes as unknown[])
+        .filter((s): s is Partial<MapStroke> => Boolean(s && typeof s === 'object'))
+        .map((s, idx): MapStroke => ({
+          id: typeof s.id === 'string' && s.id.trim() ? s.id.trim() : `stroke-auto-${idx + 1}`,
+          points: Array.isArray(s.points)
+            ? s.points
+                .filter(
+                  (pt): pt is { x: number; y: number } =>
+                    Boolean(pt && typeof pt === 'object') &&
+                    typeof pt.x === 'number' &&
+                    Number.isFinite(pt.x) &&
+                    typeof pt.y === 'number' &&
+                    Number.isFinite(pt.y)
+                )
+                .map((pt) => ({ x: Math.round(pt.x), y: Math.round(pt.y) }))
+            : [],
+          color: typeof s.color === 'string' && s.color.trim() ? s.color.trim() : '#dfa12b',
+          width:
+            typeof s.width === 'number' && Number.isFinite(s.width)
+              ? Math.max(1, Math.min(20, s.width))
+              : 3,
+          dashed: Boolean(s.dashed),
+          label: typeof s.label === 'string' && s.label.trim() ? s.label : undefined,
+          authorId: typeof s.authorId === 'string' && s.authorId.trim() ? s.authorId : 'kp-core',
+          authorName: typeof s.authorName === 'string' && s.authorName.trim() ? s.authorName : 'KP',
+          visibility: s.visibility === 'kp_only' ? 'kp_only' : 'all',
+          createdAt: typeof s.createdAt === 'string' && s.createdAt ? s.createdAt : nowIso,
+        }))
+        .filter((s) => s.points.length >= 2)
+    : [];
+
+  const labels: MapTextLabel[] = Array.isArray(raw.labels)
+    ? (raw.labels as unknown[])
+        .filter((l): l is Partial<MapTextLabel> => Boolean(l && typeof l === 'object'))
+        .map((l, idx): MapTextLabel => ({
+          id: typeof l.id === 'string' && l.id.trim() ? l.id.trim() : `label-auto-${idx + 1}`,
+          x: typeof l.x === 'number' && Number.isFinite(l.x) ? Math.round(l.x) : 120,
+          y: typeof l.y === 'number' && Number.isFinite(l.y) ? Math.round(l.y) : 120,
+          text: typeof l.text === 'string' && l.text.trim() ? l.text.trim() : '标注',
+          color: typeof l.color === 'string' && l.color.trim() ? l.color.trim() : '#dfa12b',
+          fontSize:
+            typeof l.fontSize === 'number' && Number.isFinite(l.fontSize)
+              ? Math.max(10, Math.min(48, Math.round(l.fontSize)))
+              : 14,
+          badge: typeof l.badge === 'boolean' ? l.badge : true,
+          authorId: typeof l.authorId === 'string' && l.authorId.trim() ? l.authorId : 'kp-core',
+          authorName: typeof l.authorName === 'string' && l.authorName.trim() ? l.authorName : 'KP',
+          visibility: l.visibility === 'kp_only' ? 'kp_only' : 'all',
+          createdAt: typeof l.createdAt === 'string' && l.createdAt ? l.createdAt : nowIso,
+        }))
+    : [];
+
   return {
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : base.title,
     backgroundUrl: typeof raw.backgroundUrl === 'string' ? raw.backgroundUrl.trim() : '',
@@ -169,9 +269,9 @@ export function normalizeMapBoard(
         : base.height,
     showGrid: typeof raw.showGrid === 'boolean' ? raw.showGrid : base.showGrid,
     showZones: typeof raw.showZones === 'boolean' ? raw.showZones : base.showZones,
-    pins: Array.isArray(raw.pins) ? raw.pins : [],
-    strokes: Array.isArray(raw.strokes) ? raw.strokes : [],
-    labels: Array.isArray(raw.labels) ? raw.labels : [],
+    pins,
+    strokes,
+    labels,
   };
 }
 

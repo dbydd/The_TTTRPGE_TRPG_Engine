@@ -12,6 +12,7 @@ import { useAppSelector, useWorkspaceViewModel } from './viewmodels';
 import { StagePane } from './components/StagePane';
 import { TablePane } from './components/TablePane';
 import { CanvasPane } from './components/CanvasPane';
+import { PaneErrorBoundary } from './components/PaneErrorBoundary';
 import { WorkbenchModals } from './components/WorkbenchModals';
 
 const ROLE_OPTIONS = [
@@ -114,9 +115,15 @@ export const App: React.FC = () => {
 
       {/* LAYOUT 1: Desktop 3-Pane Split Workbench (>= 1024px) */}
       <main className="workbench-desktop" aria-label="桌面端三区工作台">
-        <StagePane />
-        <TablePane />
-        <CanvasPane />
+        <PaneErrorBoundary paneName="人偶舞台区">
+          <StagePane />
+        </PaneErrorBoundary>
+        <PaneErrorBoundary paneName="玩家聊天室">
+          <TablePane />
+        </PaneErrorBoundary>
+        <PaneErrorBoundary paneName="动态桌面画布">
+          <CanvasPane />
+        </PaneErrorBoundary>
       </main>
 
       {/* LAYOUT 2: Dedicated Mobile Portrait Layout (< 1024px) */}
@@ -130,9 +137,21 @@ export const App: React.FC = () => {
       )}
 
       <main className="mobile-shell-body" aria-label="移动端单区视图">
-        {mobileTab === 'stage' && <StagePane />}
-        {mobileTab === 'table' && <TablePane />}
-        {mobileTab === 'canvas' && <CanvasPane />}
+        {mobileTab === 'stage' && (
+          <PaneErrorBoundary paneName="人偶舞台区">
+            <StagePane />
+          </PaneErrorBoundary>
+        )}
+        {mobileTab === 'table' && (
+          <PaneErrorBoundary paneName="玩家聊天室">
+            <TablePane />
+          </PaneErrorBoundary>
+        )}
+        {mobileTab === 'canvas' && (
+          <PaneErrorBoundary paneName="动态桌面画布">
+            <CanvasPane />
+          </PaneErrorBoundary>
+        )}
       </main>
 
       <nav className="mobile-bottom-nav" aria-label="移动端主区导航">
