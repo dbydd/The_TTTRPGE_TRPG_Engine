@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs & compiled binaries
+dist/
+apps/web/dist/
+*.tsbuildinfo
+*.bun-build
+
+# Runtime campaign directories, databases & secrets
+projects/*
+!projects/.gitkeep
+apps/server/data/assets/uploads/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

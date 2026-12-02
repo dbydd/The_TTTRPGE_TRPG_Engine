@@ -1,0 +1,38 @@
+{
+  "name": "@dbydd/pi-hindsight-s1enhanced",
+  "version": "1.1.0-pi17",
+  "description": "Pi 1.7.0 durable long-term memory & System One RAG extension backed by Hindsight (Pi-only, multi-agent headless ready).",
+  "type": "module",
+  "main": "./extensions/index.ts",
+  "exports": {
+    ".": "./extensions/index.ts"
+  },
+  "pi": {
+    "extensions": ["./extensions"],
+    "skills": ["./skills"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@vectorize-io/hindsight-client": "^0.9.0",
+    "jsonc-parser": "^3.3.1",
+    "system-one-core": "^0.2.1"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": ">=1.1.24 <2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
+    "@types/node": "^22.15.0",
+    "typebox": "^1.4.7",
+    "typescript": "^5.8.3"
+  }
+}

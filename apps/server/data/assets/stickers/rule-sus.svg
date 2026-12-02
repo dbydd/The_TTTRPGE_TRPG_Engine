@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="180" viewBox="0 0 180 180">
+  <rect width="180" height="180" rx="14" fill="#0c1210"/>
+  <rect x="6" y="6" width="168" height="168" rx="10" fill="#141e1b" stroke="#dfa12b" stroke-width="2.5"/>
+  <text x="90" y="76" text-anchor="middle" fill="#dfa12b" font-family="-apple-system,PingFang SC,sans-serif" font-weight="800" font-size="40">?!</text>
+  <text x="90" y="118" text-anchor="middle" fill="#edf3ef" font-family="-apple-system,PingFang SC,sans-serif" font-weight="700" font-size="22">这规则有诈</text>
+  <text x="90" y="146" text-anchor="middle" fill="#91a69d" font-family="-apple-system,PingFang SC,sans-serif" font-size="14">绝对被篡改了</text>
+</svg>

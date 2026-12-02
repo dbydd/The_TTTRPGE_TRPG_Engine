@@ -1,0 +1,556 @@
+import type {
+  AgentContextFileItem,
+  AgentLLMConfig,
+  AgentPiInspection,
+  AssetCategory,
+  CampaignSnapshot,
+  ChatChannel,
+  CheckModifier,
+  CheckpointInfo,
+  CustomProviderProbe,
+  DiceDifficulty,
+  DiceRulesetId,
+  ExportFormat,
+  ModelCatalogResponse,
+  ModelRoutingConfig,
+  PuppetControlMode,
+  PuppetLLMConfig,
+  StickerItem,
+  StorageSummary,
+  UserRole,
+} from '../types/trpg';
+
+export interface PendingCheckRequestItem {
+  actorName: string;
+  skill: string;
+  expression?: string;
+  target?: number | null;
+  ruleDirection?: 'auto' | 'lte' | 'gte' | 'raw';
+  difficulty?: DiceDifficulty;
+  secret?: boolean;
+  reason?: string;
+  body?: string;
+  modifiers?: CheckModifier[];
+}
+
+let activeViewerRole: UserRole = 'human_pl';
+
+export function setApiViewerRole(role: UserRole): void {
+  activeViewerRole = role;
+}
+
+export function getApiViewerRole(): UserRole {
+  return activeViewerRole;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-TTTRPGE-Role': activeViewerRole,
+      ...(init?.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const trpgApi = {
+  getCampaign: (role?: UserRole) => {
+    const effective = role ?? activeViewerRole;
+    return apiJson<{
+      campaign: CampaignSnapshot;
+      checkpoints: CheckpointInfo[];
+      storage: StorageSummary;
+    }>(`/api/campaign?role=${encodeURIComponent(effective)}`);
+  },
+
+  createAgent: (payload: {
+    name: string;
+    archetype?: string;
+    titleBadge?: string;
+    boundPuppetId?: string;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/agents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createPuppet: (payload: {
+    name: string;
+    roleType: 'pc' | 'npc';
+    titleLine?: string;
+    description?: string;
+    personality?: string;
+    ownerPlayerId?: string;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/puppets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  resetCampaign: () =>
+    apiJson<{
+      campaign: CampaignSnapshot;
+      checkpoints: CheckpointInfo[];
+      storage: StorageSummary;
+    }>('/api/reset', { method: 'POST' }),
+
+  updateSettings: (
+    patch: Partial<ModelRoutingConfig> & {
+      applyToAllAgents?: boolean;
+      applyToAllPuppets?: boolean;
+    }
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  updateProjectSettings: (patch: {
+    maxAutonomousTurns?: number;
+    humanControlMode?: PuppetControlMode;
+    diceRuleset?: DiceRulesetId;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/project/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  retryTableMessage: (messageId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/table/retry', {
+      method: 'POST',
+      body: JSON.stringify({ messageId }),
+    }),
+
+  startFreeChat: (payload: { channel: string; maxTurns?: number }) =>
+    apiJson<{ campaign: CampaignSnapshot; completedTurns: number }>('/api/table/free-chat', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  stopFreeChat: (channel: string) =>
+    apiJson<{ stopped: boolean }>('/api/table/free-chat/stop', {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
+    }),
+
+  createChannel: (payload: {
+    kind: 'dm' | 'group';
+    name?: string;
+    memberIds: string[];
+    createdBy?: string;
+  }) =>
+    apiJson<{ channel: ChatChannel; campaign: CampaignSnapshot }>('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteChannel: (channelId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/channels/${channelId}`, {
+      method: 'DELETE',
+    }),
+
+  saveCheckpoint: (label?: string) =>
+    apiJson<{ checkpoint: CheckpointInfo; checkpoints: CheckpointInfo[] }>('/api/checkpoints', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    }),
+
+  restoreCheckpoint: (ckptId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/checkpoints/${ckptId}/restore`, {
+      method: 'POST',
+    }),
+
+  stageDirect: (payload: {
+    text?: string;
+    targetPuppetId?: string;
+    mode: 'director' | 'manual' | 'auto' | 'kp_narrate';
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot; reactedNames?: string[] }>('/api/stage/direct', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runFreeBanter: (payload?: { targetPuppetId?: string; maxPuppets?: number }) =>
+    apiJson<{ campaign: CampaignSnapshot; reactedNames?: string[] }>('/api/stage/free-banter', {
+      method: 'POST',
+      body: payload ? JSON.stringify(payload) : undefined,
+    }),
+
+  stopStageCascade: () =>
+    apiJson<{ stopped: boolean }>('/api/stage/stop', { method: 'POST' }),
+
+  stageSwipe: (entryId: string, delta: number) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/stage/swipe', {
+      method: 'POST',
+      body: JSON.stringify({ entryId, delta }),
+    }),
+
+  stageRegenerate: (entryId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/stage/regenerate', {
+      method: 'POST',
+      body: JSON.stringify({ entryId }),
+    }),
+
+  getStickers: () =>
+    apiJson<{ stickersDir: string; stickers: StickerItem[] }>('/api/stickers'),
+
+  uploadStickers: async (files: FileList) => {
+    const fd = new FormData();
+    for (let i = 0; i < files.length; i++) {
+      fd.append('files', files[i]);
+    }
+    const res = await fetch('/api/stickers/upload', {
+      method: 'POST',
+      headers: { 'X-TTTRPGE-Role': activeViewerRole },
+      body: fd,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<{
+      savedCount: number;
+      stickersDir: string;
+      stickers: StickerItem[];
+    }>;
+  },
+
+  sendTableMessage: (payload: {
+    text: string;
+    channel: string;
+    asRole: 'human_pl' | 'human_kp';
+    aiPaused?: boolean;
+    autoActStage?: boolean;
+    sticker?: { url: string; name: string };
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/table/message', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  requestChecks: (payload: {
+    channel: string;
+    checks: PendingCheckRequestItem[];
+    batchId?: string;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot; batchId: string; messageIds: string[] }>(
+      '/api/table/request-check',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  executeRoll: (messageId: string) =>
+    apiJson<{ campaign: CampaignSnapshot; remainingPendingCount?: number; batchId?: string }>(
+      '/api/table/roll',
+      {
+        method: 'POST',
+        body: JSON.stringify({ messageId }),
+      }
+    ),
+
+  executeRollBatch: (payload: {
+    channel: string;
+    messageIds?: string[];
+    batchId?: string;
+  }) =>
+    apiJson<{
+      campaign: CampaignSnapshot;
+      resolvedMessageIds: string[];
+      remainingPendingCount: number;
+      batchId?: string;
+    }>('/api/table/roll-batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adjudicateRolls: (payload: {
+    channel: string;
+    batchId?: string;
+    messageIds?: string[];
+    note?: string;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot; adjudicatedCount: number }>(
+      '/api/table/adjudicate-rolls',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  customRoll: (payload: {
+    channel: string;
+    expression: string;
+    skill?: string;
+    target?: number | null;
+    ruleDirection?: 'auto' | 'lte' | 'gte' | 'raw';
+    difficulty?: DiceDifficulty;
+    modifiers?: CheckModifier[];
+    actorName?: string;
+    reason?: string;
+    secret?: boolean;
+    asRole?: 'human_pl' | 'human_kp';
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/table/custom-roll', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  switchOutfit: (
+    puppetId: string,
+    payload: {
+      outfitId?: string;
+      newOutfit?: { name: string; description: string; avatarUrl: string; visualPromptNote: string };
+    }
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/puppets/${puppetId}/outfit`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePuppetVisuals: (puppetId: string, payload: { avatarUrl?: string; turnaroundUrl?: string }) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/puppets/${puppetId}/visuals`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePuppetConfig: (
+    puppetId: string,
+    payload: {
+      description?: string;
+      personality?: string;
+      actingContract?: string;
+      titleLine?: string;
+      hp?: number;
+      cognition?: number;
+      condition?: string;
+      inventory?: string[];
+      llmConfig?: Partial<PuppetLLMConfig>;
+    }
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/puppets/${puppetId}/config`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAgentProfile: (
+    agentId: string,
+    payload: {
+      name?: string;
+      bio?: string;
+      titleBadge?: string;
+      avatarUrl?: string;
+      accentColor?: string;
+      diceColor?: string;
+      archetype?: string;
+    }
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/agents/${agentId}/profile`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAgentConfig: (
+    agentId: string,
+    payload: {
+      llmConfig?: Partial<AgentLLMConfig>;
+      allowSelfEdit?: boolean;
+      plugins?: string[];
+      codemodeEnabled?: boolean | null;
+      mcpServers?: Record<string, import('../types/trpg').McpServerConfigItem>;
+    }
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/agents/${agentId}/config`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  saveAgentWorkspaceFile: (agentId: string, path: string, content: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/agents/${agentId}/workspace`, {
+      method: 'PUT',
+      body: JSON.stringify({ path, content }),
+    }),
+
+  triggerAgentSelfModify: (agentId: string, prompt?: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/agents/${agentId}/self-modify`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    }),
+
+  toggleRuleFlag: (ruleId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/rules/toggle', {
+      method: 'PATCH',
+      body: JSON.stringify({ ruleId }),
+    }),
+
+  moveZone: (zoneId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/zones/move', {
+      method: 'POST',
+      body: JSON.stringify({ zoneId }),
+    }),
+
+  toggleQuestObjective: (questId: string, objectiveId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/quests/toggle', {
+      method: 'PATCH',
+      body: JSON.stringify({ questId, objectiveId }),
+    }),
+
+  postWidgetEvent: (widgetId: string, action: string, payload: Record<string, unknown>) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/widgets/event', {
+      method: 'POST',
+      body: JSON.stringify({ widgetId, action, payload }),
+    }),
+
+  selectWidget: (widgetId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/widgets/select', {
+      method: 'POST',
+      body: JSON.stringify({ widgetId }),
+    }),
+
+  cycleWidget: () =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/widgets/cycle', { method: 'POST' }),
+
+  uploadAsset: async (params: {
+    file: File;
+    name: string;
+    category: AssetCategory;
+    description?: string;
+    tags?: string;
+  }) => {
+    const fd = new FormData();
+    fd.append('file', params.file);
+    fd.append('name', params.name);
+    fd.append('category', params.category);
+    if (params.description) fd.append('description', params.description);
+    if (params.tags) fd.append('tags', params.tags);
+    const res = await fetch('/api/assets/upload', {
+      method: 'POST',
+      headers: { 'X-TTTRPGE-Role': activeViewerRole },
+      body: fd,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<{ campaign: CampaignSnapshot }>;
+  },
+
+  importSillyTavernCard: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/puppets/import-card', {
+      method: 'POST',
+      headers: { 'X-TTTRPGE-Role': activeViewerRole },
+      body: fd,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json() as Promise<{ campaign: CampaignSnapshot; embeddedLoreCount: number }>;
+  },
+
+  importWorldInfo: (
+    worldInfo: Record<string, unknown>,
+    layer: 'L1_public' | 'L2_discovered' | 'L4_kp_secret'
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot; importedCount: number }>('/api/lore/import', {
+      method: 'POST',
+      body: JSON.stringify({ worldInfo, layer }),
+    }),
+
+  getExportPreview: (format: ExportFormat, role?: UserRole) => {
+    const effective = role ?? activeViewerRole;
+    return apiJson<{ filename: string; mime: string; content: string }>(
+      `/api/export?format=${encodeURIComponent(format)}&role=${encodeURIComponent(effective)}`
+    );
+  },
+
+  getPiStatus: () =>
+    apiJson<{
+      projectId: string;
+      projectPiDir: string;
+      agents: Array<{
+        agentId: string;
+        agentName: string;
+        sessionActive: boolean;
+        codemodeEnabled: boolean;
+        codemodeMode: 'on' | 'only';
+        mcpServers: Array<{
+          name: string;
+          enabled: boolean;
+          exposure: string;
+          transport: 'stdio' | 'http';
+          source: string;
+          override?: string;
+        }>;
+        mcpErrors: string[];
+        configuredExtensionPaths: string[];
+        configuredSkillPaths: string[];
+        activeTools: string[];
+        loadedExtensions: string[];
+        loadedSkills: string[];
+        extensionErrors: string[];
+        hindsightRag:
+          | {
+              enabled: true;
+              baseUrl: string;
+              privateBankId: string;
+              publicBankId: string;
+              publicAccess: 'read-write' | 'read';
+            }
+          | { enabled: false };
+      }>;
+    }>('/api/pi/status'),
+
+  getModelCatalog: () => apiJson<ModelCatalogResponse>('/api/models/catalog'),
+
+  discoverModels: (extraProviders?: CustomProviderProbe[]) =>
+    extraProviders && extraProviders.length > 0
+      ? apiJson<ModelCatalogResponse>('/api/models/discover', {
+          method: 'POST',
+          body: JSON.stringify({
+            extraProviders: extraProviders.map((provider) => ({
+              ...(provider.id ? { id: provider.id } : {}),
+              ...(provider.name ? { name: provider.name } : {}),
+              ...(provider.api ? { api: provider.api } : {}),
+              baseUrl: provider.baseUrl,
+              ...(provider.apiKey ? { apiKey: provider.apiKey } : {}),
+            })),
+          }),
+        })
+      : apiJson<ModelCatalogResponse>('/api/models/catalog'),
+
+  inspectAgentPi: (agentId: string, viewerRole?: UserRole, limit = 80) => {
+    const params = new URLSearchParams();
+    if (viewerRole) params.set('viewerRole', viewerRole);
+    if (limit !== undefined) params.set('limit', String(limit));
+    const qs = params.toString();
+    return apiJson<AgentPiInspection>(
+      `/api/agents/${encodeURIComponent(agentId)}/pi-inspect${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getPuppetContextFiles: (puppetId: string) =>
+    apiJson<{ puppetId: string; puppetName: string; contextFiles: AgentContextFileItem[] }>(
+      `/api/puppets/${encodeURIComponent(puppetId)}/context-files`
+    ),
+
+  savePuppetContextFile: (puppetId: string, path: string, content: string) =>
+    apiJson<{ savedPath: string; scope: string; contextFiles: AgentContextFileItem[] }>(
+      `/api/puppets/${encodeURIComponent(puppetId)}/context-files`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ path, content }),
+      }
+    ),
+
+  popDirector: (frameId?: string, reason?: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/directors/pop', {
+      method: 'POST',
+      body: JSON.stringify({ frameId, reason }),
+    }),
+
+  clearDirectors: () =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/directors/clear', {
+      method: 'POST',
+    }),
+};

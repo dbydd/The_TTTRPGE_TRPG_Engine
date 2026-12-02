@@ -1,0 +1,662 @@
+export type UserRole = 'human_pl' | 'human_kp' | 'spectator';
+export type GamePhase = 'ooc_discuss' | 'check_resolve' | 'stage_act' | 'free_banter';
+export type PuppetControlMode = 'director' | 'manual' | 'auto';
+export type CanvasTabId = 'rules' | 'quests' | 'map' | 'status' | 'sandbox';
+export type MobileTabId = 'stage' | 'table' | 'canvas';
+export type LoreLayer = 'L1_public' | 'L2_discovered' | 'L3_puppet' | 'L4_kp_secret';
+export type ExportFormat = 'novel' | 'screenplay' | 'full_md' | 'json';
+
+export type AssetCategory =
+  | 'player_avatar'
+  | 'puppet_avatar'
+  | 'turnaround'
+  | 'outfit'
+  | 'quest_art'
+  | 'scene_bg';
+
+export interface AssetItem {
+  id: string;
+  name: string;
+  category: AssetCategory;
+  url: string;
+  tags: string[];
+  boundEntityId?: string;
+  description?: string;
+  createdAt: string;
+}
+
+export interface ChatChannel {
+  id: string;
+  name: string;
+  kind: 'main' | 'dm' | 'group';
+  memberIds: string[];
+  createdBy: string;
+  description?: string;
+  createdAt: string;
+}
+
+export interface PuppetOutfit {
+  id: string;
+  name: string;
+  description: string;
+  avatarUrl: string;
+  visualPromptNote: string;
+  unlocked: boolean;
+}
+
+export interface QuestCard {
+  id: string;
+  title: string;
+  kind: 'main' | 'side' | 'secret';
+  status: 'active' | 'completed' | 'failed';
+  summary: string;
+  objectives: { id: string; text: string; done: boolean }[];
+  artUrl?: string;
+  visibleTo: 'all' | 'kp_only' | string;
+}
+
+export interface LoreEntry {
+  id: string;
+  title: string;
+  layer: LoreLayer;
+  keys: string[];
+  secondaryKeys?: string[];
+  logic?: 'AND_ANY' | 'NOT_ALL' | 'NOT_ANY' | 'AND_ALL';
+  unlocked: boolean;
+  ownerPuppetId?: string;
+  insertionDepth: number;
+  content: string;
+}
+
+export type ModelApiProtocol =
+  | 'openai-completions'
+  | 'openai-responses'
+  | 'anthropic-messages';
+
+export interface ModelProviderConfig {
+  id: string;
+  name: string;
+  api: ModelApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  enabled?: boolean;
+}
+
+export interface LLMProtocolKnobs {
+  maxTokens?: number;
+  contextWindowMessages?: number;
+  contextMaxChars?: number;
+  topP?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  reasoningEffort?: 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high';
+  verbosity?: 'default' | 'low' | 'medium' | 'high';
+  enableThinking?: 'default' | 'on' | 'off';
+  extraBodyJson?: string;
+}
+
+export interface PuppetLLMConfig extends LLMProtocolKnobs {
+  liveEnabled: boolean;
+  api?: ModelApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  temperature: number;
+}
+
+export type DiceRulesetId = 'graded_8tier' | 'coc7_classic' | 'pf2e_4tier';
+export type DiceDifficulty = 'regular' | 'hard' | 'extreme';
+export type CheckModifierKind =
+  | 'target_delta'
+  | 'roll_delta'
+  | 'bonus_die'
+  | 'penalty_die'
+  | 'advantage'
+  | 'disadvantage';
+
+export interface CheckModifier {
+  id?: string;
+  source: string;
+  label: string;
+  kind: CheckModifierKind;
+  value: number;
+  appliesTo?: string[];
+}
+
+export interface PuppetTrait {
+  id: string;
+  name: string;
+  description?: string;
+  active?: boolean;
+  tags?: string[];
+  modifiers?: CheckModifier[];
+}
+
+export interface PuppetCard {
+  id: string;
+  name: string;
+  roleType: 'pc' | 'npc' | 'narrator';
+  ownerPlayerId: string;
+  ownerDisplayName: string;
+  modelLabel: string;
+  llmConfig: PuppetLLMConfig;
+  titleLine: string;
+  avatarUrl: string;
+  turnaroundUrl?: string;
+  activeOutfitId: string;
+  outfits: PuppetOutfit[];
+  description: string;
+  personality: string;
+  scenario: string;
+  actingContract: string;
+  knowledgeScope: string[];
+  stateProjection: {
+    hp: number;
+    hpMax: number;
+    cognition: number;
+    cognitionMax: number;
+    condition: string;
+    inventory: string[];
+    skills?: Record<string, number>;
+    attributes?: Record<string, number>;
+    traits?: PuppetTrait[];
+  };
+}
+
+export interface AgentLLMConfig extends LLMProtocolKnobs {
+  mode: 'demo' | 'openai_live' | 'pi_cli_live';
+  api?: ModelApiProtocol;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  temperature: number;
+  fallbackApi?: ModelApiProtocol;
+  fallbackBaseUrl?: string;
+  fallbackApiKey?: string;
+  fallbackModel?: string;
+}
+
+export interface SelfEditLogItem {
+  id: string;
+  time: string;
+  summary: string;
+}
+
+export interface PiAgentProfile {
+  id: string;
+  name: string;
+  kind: 'kp' | 'ai_pl' | 'human_pl';
+  avatarUrl: string;
+  bio: string;
+  titleBadge: string;
+  accentColor: string;
+  diceColor: string;
+  boundPuppetId: string;
+  boundPuppetName: string;
+  archetype: string;
+  model: string;
+  llmConfig: AgentLLMConfig;
+  allowSelfEdit: boolean;
+  selfEditLogs: SelfEditLogItem[];
+  status: string;
+  activityState?: 'idle' | 'thinking' | 'tool_calling' | 'acting' | 'error';
+  activityChannelId?: string;
+  activitySteps?: { label: string; done: boolean }[];
+  activityStartedAt?: number;
+  sessionCheckpoint: string;
+  plugins: string[];
+  codemodeEnabled?: boolean;
+  mcpServers?: Record<string, McpServerConfigItem>;
+  workspaceFiles: { path: string; content: string }[];
+}
+
+export interface StageEntry {
+  id: string;
+  speakerId: string;
+  speakerName: string;
+  speakerKind: 'narrator' | 'pc' | 'npc';
+  speakerAvatarUrl?: string;
+  outfitName?: string;
+  ownerNote?: string;
+  timestamp: string;
+  swipes: string[];
+  activeSwipe: number;
+  ephemeralDirection?: string;
+  triggeredLoreIds: string[];
+  modelUsed: string;
+  location: string;
+}
+
+export interface ToolTraceStep {
+  tool: string;
+  summary: string;
+}
+
+export interface RollData {
+  id: string;
+  batchId?: string;
+  actorName: string;
+  skill: string;
+  expression: string;
+  target: number;
+  baseTarget?: number;
+  effectiveTarget?: number;
+  ruleset?: DiceRulesetId;
+  difficulty?: DiceDifficulty;
+  modifiers?: CheckModifier[];
+  modifierBreakdown?: string;
+  thresholdScaleText?: string;
+  achievedTierLabel?: string;
+  margin?: number;
+  rolled?: number;
+  detailRolls?: number[];
+  outcome?:
+    | 'critical'
+    | 'extreme'
+    | 'hard'
+    | 'success'
+    | 'partial_fail'
+    | 'fail'
+    | 'severe_fail'
+    | 'fumble'
+    | 'raw';
+  ruleDirection?: 'lte' | 'gte' | 'raw';
+  passed?: boolean | null;
+  comparisonText?: string;
+  verdictText?: string;
+  adjudicatedBy?: 'dice_maiden';
+  requestedBy?: string;
+  kpOnlyVerdict?: string;
+  secret?: boolean;
+  pending?: boolean;
+  reason: string;
+}
+
+export interface StickerItem {
+  id: string;
+  name: string;
+  url: string;
+  source: 'project' | 'builtin';
+}
+
+export interface TableMessage {
+  id: string;
+  channel: string;
+  authorId: string;
+  authorName: string;
+  authorAvatarUrl?: string;
+  authorKind: 'kp' | 'ai_pl' | 'human_pl' | 'system';
+  roleHint?: string;
+  timestamp: string;
+  body: string;
+  sticker?: { url: string; name: string };
+  toolTrace?: ToolTraceStep[];
+  roll?: RollData;
+  stageJumpId?: string;
+  isWhisper?: boolean;
+  failed?: boolean;
+  retryContext?: {
+    promptText: string;
+    responderId: string;
+    sticker?: { url: string; name: string };
+  };
+}
+
+export interface RuleClause {
+  id: string;
+  clauseNo: string;
+  text: string;
+  anomalyNote?: string;
+  flagged: boolean;
+  linkedZoneId?: string;
+}
+
+export interface MapZone {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  status: 'current' | 'explored' | 'fog' | 'hazard';
+  summary: string;
+  rulesHint: string;
+}
+
+export interface SandboxWidgetSpec {
+  id: string;
+  title: string;
+  author: string;
+  description: string;
+  html: string;
+}
+
+export interface BridgeLogItem {
+  id: string;
+  time: string;
+  direction: 'widget_to_host' | 'host_to_widget';
+  summary: string;
+}
+
+export interface DirectorFrameSnapshot {
+  id: string;
+  kind: string;
+  label: string;
+  scope: 'session' | 'campaign';
+  status: 'active' | 'paused' | 'completed' | 'failed';
+  channelId?: string;
+  step?: number;
+  maxSteps?: number;
+  detail?: string;
+  meta?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type McpExposureMode = 'codemode' | 'deferred' | 'direct' | 'hidden';
+
+export interface McpServerConfigItem {
+  enabled?: boolean;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  exposure?: McpExposureMode;
+  description?: string;
+  timeout?: number;
+  toolExposure?: Record<string, McpExposureMode>;
+}
+
+export interface HindsightRagConfig {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey?: string;
+  enableForPuppets?: boolean;
+  decisionRouting?: boolean;
+  autoRetain?: boolean;
+  recallBudget?: 'low' | 'mid' | 'high';
+  maxRecallTokens?: number;
+}
+
+export interface SystemOneConfig {
+  mode: 'typesafe_system_one' | 'openai_decisions' | 'off';
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  threshold?: number;
+  maxCascadeDepth?: number;
+}
+
+export interface ModelRoutingConfig {
+  providers?: ModelProviderConfig[];
+  puppetLiveEnabled: boolean;
+  puppetApi?: ModelApiProtocol;
+  puppetBaseUrl: string;
+  puppetApiKey: string;
+  puppetModel: string;
+  agentMode: 'demo' | 'magpie_live' | 'pi_cli_live';
+  agentApi?: ModelApiProtocol;
+  agentBaseUrl: string;
+  agentApiKey: string;
+  agentModel: string;
+  fallbackApi?: ModelApiProtocol;
+  fallbackBaseUrl?: string;
+  fallbackApiKey?: string;
+  fallbackModel?: string;
+  systemOne?: SystemOneConfig;
+  hindsight?: HindsightRagConfig;
+  codemodeEnabled?: boolean;
+  codemodeMode?: 'on' | 'only';
+  mcpServers?: Record<string, McpServerConfigItem>;
+  piExtensions?: string[];
+  piSkills?: string[];
+  inheritHostPiPlugins?: boolean;
+}
+
+export interface CheckpointRecoveryScope {
+  campaignState: boolean;
+  managedFiles: boolean;
+  piSessions: 'tree_branch' | 'snapshot' | 'none';
+  deploymentConfig: 'preserved';
+  hindsightMemory: 'not_rewound';
+}
+
+export interface CheckpointInfo {
+  id: string;
+  parentId?: string | null;
+  label: string;
+  createdAt: string;
+  fileCount?: number;
+  recoveryScope?: CheckpointRecoveryScope;
+}
+
+export interface StorageSummary {
+  campaignDir: string;
+  sqlitePath: string;
+  fileMappedDirs: string[];
+  sqliteTables: string[];
+}
+
+export interface ProjectListItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  dirPath: string;
+  updatedAt: string;
+}
+
+export interface CampaignSnapshot {
+  id: string;
+  title: string;
+  subtitle: string;
+  currentLocation: string;
+  currentTime: string;
+  clockProgress: number;
+  phase: GamePhase;
+  channels: ChatChannel[];
+  puppets: PuppetCard[];
+  agents: PiAgentProfile[];
+  lore: LoreEntry[];
+  stageEntries: StageEntry[];
+  tableMessages: TableMessage[];
+  rules: RuleClause[];
+  zones: MapZone[];
+  quests: QuestCard[];
+  assets: AssetItem[];
+  widgets: SandboxWidgetSpec[];
+  activeWidgetId: string;
+  bridgeLogs: BridgeLogItem[];
+  directorStack?: DirectorFrameSnapshot[];
+  modelConfig: ModelRoutingConfig;
+  maxAutonomousTurns?: number;
+  humanControlMode?: PuppetControlMode;
+  diceRuleset?: DiceRulesetId;
+}
+
+/* ============================================================================
+   Live Model Catalog & OMP Model Picker Contracts
+   ============================================================================ */
+
+export type ModelCategory = 'chat' | 'reasoning' | 'vision' | 'fast' | 'embedding' | 'audio';
+export type ModelCategoryFilter = 'all' | 'chat' | 'reasoning' | 'vision' | 'fast' | 'other';
+
+export interface CustomProviderProbe {
+  id?: string;
+  name?: string;
+  api?: ModelApiProtocol;
+  baseUrl: string;
+  apiKey?: string;
+}
+
+export interface DiscoveredProvider {
+  id: string;
+  name: string;
+  api: ModelApiProtocol;
+  monogram: string;
+  accentColor: string;
+  baseUrl: string;
+  apiKey: string;
+  status: 'online' | 'offline' | 'error';
+  latencyMs?: number;
+  modelCount: number;
+  error?: string;
+}
+
+export interface DiscoveredModel {
+  id: string;
+  displayName: string;
+  api: ModelApiProtocol;
+  providerId: string;
+  providerName: string;
+  providerMonogram: string;
+  providerAccent: string;
+  baseUrl: string;
+  apiKey: string;
+  ownedBy?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  inputModalities: string[];
+  outputModalities: string[];
+  reasoning: boolean;
+  reasoningLevels: string[];
+  toolCall: boolean;
+  categories: ModelCategory[];
+}
+
+export interface ModelCatalogResponse {
+  fetchedAt: string;
+  providers: DiscoveredProvider[];
+  models: DiscoveredModel[];
+}
+
+/* ============================================================================
+   Pi Agent Deep Inspection & Live Trace Contracts
+   ============================================================================ */
+
+export interface AgentLiveTraceEvent {
+  id: string;
+  timestamp: string;
+  kind:
+    | 'turn_start'
+    | 'thinking'
+    | 'text'
+    | 'tool_start'
+    | 'tool_end'
+    | 'compaction'
+    | 'retry'
+    | 'settled';
+  summary: string;
+  detail?: string;
+  toolName?: string;
+  isError?: boolean;
+}
+
+export interface AgentLiveTraceState {
+  thinkingText: string;
+  draftText: string;
+  activeToolName: string | null;
+  events: AgentLiveTraceEvent[];
+}
+
+export interface AgentTraceItem {
+  id: string;
+  timestamp: string;
+  kind:
+    | 'trigger'
+    | 'thinking'
+    | 'tool_call'
+    | 'tool_result'
+    | 'assistant'
+    | 'compaction'
+    | 'system';
+  title: string;
+  customType?: string;
+  channelName?: string;
+  model?: string;
+  thinking?: string;
+  text?: string;
+  toolName?: string;
+  toolCallId?: string;
+  toolArgs?: string;
+  toolResultText?: string;
+  isError?: boolean;
+  usage?: { input?: number; output?: number; cacheRead?: number };
+  stopReason?: string;
+}
+
+export interface AgentContextFileItem {
+  path: string;
+  label: string;
+  category: 'stable_prefix' | 'system_prompt' | 'profile' | 'workspace' | 'pi_config' | 'project_file';
+  loadingMode?: 'stable_prefix' | 'on_demand' | 'runtime_preview';
+  editable: boolean;
+  sizeBytes: number;
+  content: string;
+}
+
+export interface AgentPiInspection {
+  agentId: string;
+  agentName: string;
+  agentKind: 'kp' | 'ai_pl' | 'human_pl';
+  firewallBlocked: boolean;
+  process: {
+    sessionActive: boolean;
+    sessionId: string | null;
+    sessionFile: string | null;
+    cwd: string;
+    model: string;
+    baseUrl: string;
+    thinkingLevel: string;
+    isStreaming: boolean;
+    activityState: 'idle' | 'thinking' | 'tool_calling' | 'acting' | 'error';
+    status: string;
+    totalEntries: number;
+    estimatedContextTokens: number;
+    usageSummary: { input: number; output: number; cacheRead: number };
+    compactionCount: number;
+    lastUpdatedAt: string | null;
+  };
+  live: AgentLiveTraceState;
+  timeline: AgentTraceItem[];
+  systemPrompt: string;
+  contextFiles: AgentContextFileItem[];
+  capabilities: {
+    codemodeEnabled: boolean;
+    codemodeMode: 'on' | 'only';
+    mcpServers: Array<{
+      name: string;
+      enabled: boolean;
+      exposure: string;
+      transport: 'stdio' | 'http';
+      source: string;
+      override?: string;
+      target?: string;
+    }>;
+    mcpErrors: string[];
+    activeTools: string[];
+    toolsGrouped: {
+      builtin: string[];
+      trpg: string[];
+      kp: string[];
+      hindsight: string[];
+      mcp: string[];
+      codemode: string[];
+      extension: string[];
+    };
+    loadedExtensions: string[];
+    loadedSkills: string[];
+    extensionErrors: string[];
+    configuredExtensionPaths: string[];
+    configuredSkillPaths: string[];
+    hindsightRag:
+      | {
+          enabled: true;
+          baseUrl: string;
+          privateBankId: string;
+          publicBankId: string;
+          publicAccess: 'read-write' | 'read';
+        }
+      | { enabled: false };
+  };
+}

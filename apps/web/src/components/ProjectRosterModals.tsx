@@ -1,0 +1,296 @@
+import React, { useState } from 'react';
+import { Plus, Settings2, X } from 'lucide-react';
+import type { PiAgentProfile, PuppetCard } from '../types/trpg';
+
+interface CastRosterModalProps {
+  agents: PiAgentProfile[];
+  puppets: PuppetCard[];
+  onInspectAgent: (agentId: string) => void;
+  onInspectPuppet: (puppetId: string) => void;
+  onCreateAgent: (payload: {
+    name: string;
+    archetype?: string;
+    titleBadge?: string;
+    boundPuppetId?: string;
+  }) => Promise<void>;
+  onCreatePuppet: (payload: {
+    name: string;
+    roleType: 'pc' | 'npc';
+    titleLine?: string;
+    description?: string;
+    personality?: string;
+    ownerPlayerId?: string;
+  }) => Promise<void>;
+  onClose: () => void;
+}
+
+export const CastRosterModal: React.FC<CastRosterModalProps> = ({
+  agents,
+  puppets,
+  onInspectAgent,
+  onInspectPuppet,
+  onCreateAgent,
+  onCreatePuppet,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<'players' | 'puppets'>('players');
+  const [newPlName, setNewPlName] = useState('');
+  const [newPlStyle, setNewPlStyle] = useState('');
+  const [newPlPuppetId, setNewPlPuppetId] = useState(puppets[0]?.id || '');
+
+  const [newCharName, setNewCharName] = useState('');
+  const [newCharRole, setNewCharRole] = useState<'pc' | 'npc'>('npc');
+  const [newCharTitle, setNewCharTitle] = useState('');
+  const [newCharOwner, setNewCharOwner] = useState(agents[0]?.id || 'kp-core');
+  const [busy, setBusy] = useState(false);
+
+  return (
+    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true">
+      <div className="modal-sheet" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3 className="modal-title">成员与独立模型总览（每个玩家 / 角色单独配置）</h3>
+          <button type="button" className="btn-text" onClick={onClose} aria-label="关闭">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="canvas-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            className="canvas-tab"
+            aria-selected={tab === 'players'}
+            onClick={() => setTab('players')}
+          >
+            玩家 / Agent 区（{agents.length}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="canvas-tab"
+            aria-selected={tab === 'puppets'}
+            onClick={() => setTab('puppets')}
+          >
+            角色人偶区（{puppets.length}）
+          </button>
+        </div>
+
+        <div className="modal-body">
+          {tab === 'players' && (
+            <>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {agents.map((ag) => (
+                  <div
+                    key={ag.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      padding: '10px 12px',
+                      backgroundColor: 'var(--bg-surface)',
+                      borderLeft: `3px solid ${ag.accentColor}`,
+                      borderRadius: 4,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                      <img className="avatar-img avatar-md" src={ag.avatarUrl} alt={ag.name} />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="pc-stat-name">
+                          {ag.name} · {ag.titleBadge}
+                        </div>
+                        <div className="stage-speaker-meta">
+                          控「{ag.boundPuppetName}」 · 模型：
+                          {ag.kind === 'human_pl'
+                            ? '人类直控'
+                            : `${ag.llmConfig.mode} (${ag.llmConfig.model})`}
+                          {ag.kind !== 'human_pl' && ag.allowSelfEdit ? ' · 允许自改' : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-quiet"
+                      onClick={() => {
+                        onClose();
+                        onInspectAgent(ag.id);
+                      }}
+                    >
+                      <Settings2 size={14} />
+                      独立配置
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="inspector-section" style={{ marginTop: 6 }}>
+                <h4 className="inspector-label">新增一名 AI 玩家（自动创建独立工作区目录）</h4>
+                <div className="profile-fields">
+                  <input
+                    className="composer-textarea"
+                    style={{ minHeight: 36 }}
+                    value={newPlName}
+                    onChange={(e) => setNewPlName(e.target.value)}
+                    placeholder="玩家昵称，如：老周"
+                  />
+                  <input
+                    className="composer-textarea"
+                    style={{ minHeight: 36 }}
+                    value={newPlStyle}
+                    onChange={(e) => setNewPlStyle(e.target.value)}
+                    placeholder="桌边风格，如：谨慎保守的规则律师"
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                  <select
+                    className="sandbox-select"
+                    value={newPlPuppetId}
+                    onChange={(e) => setNewPlPuppetId(e.target.value)}
+                  >
+                    <option value="">暂不绑定人偶</option>
+                    {puppets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        绑定人偶：{p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!newPlName.trim() || busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await onCreateAgent({
+                          name: newPlName.trim(),
+                          archetype: newPlStyle.trim() || undefined,
+                          boundPuppetId: newPlPuppetId || undefined,
+                        });
+                        setNewPlName('');
+                        setNewPlStyle('');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <Plus size={14} />
+                    添加 AI 玩家
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === 'puppets' && (
+            <>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {puppets.map((p) => (
+                  <div
+                    key={p.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      padding: '10px 12px',
+                      backgroundColor: 'var(--bg-surface)',
+                      borderRadius: 4,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                      <img className="avatar-img avatar-md" src={p.avatarUrl} alt={p.name} />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="pc-stat-name">
+                          {p.name}（{p.roleType === 'pc' ? 'PC' : 'NPC'}）· {p.titleLine}
+                        </div>
+                        <div className="stage-speaker-meta">
+                          归属：{p.ownerDisplayName} · 独立模型：
+                          {p.llmConfig.liveEnabled ? `Live · ${p.llmConfig.model}` : '离线占位'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-quiet"
+                      onClick={() => {
+                        onClose();
+                        onInspectPuppet(p.id);
+                      }}
+                    >
+                      <Settings2 size={14} />
+                      独立配置
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="inspector-section" style={{ marginTop: 6 }}>
+                <h4 className="inspector-label">新增角色人偶（自动生成 puppets/&lt;id&gt;.json）</h4>
+                <div className="profile-fields">
+                  <input
+                    className="composer-textarea"
+                    style={{ minHeight: 36 }}
+                    value={newCharName}
+                    onChange={(e) => setNewCharName(e.target.value)}
+                    placeholder="角色姓名，如：保安老赵"
+                  />
+                  <input
+                    className="composer-textarea"
+                    style={{ minHeight: 36 }}
+                    value={newCharTitle}
+                    onChange={(e) => setNewCharTitle(e.target.value)}
+                    placeholder="一句话定位，如：值守夜班大门的退休门卫"
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                  <select
+                    className="sandbox-select"
+                    value={newCharRole}
+                    onChange={(e) => setNewCharRole(e.target.value as 'pc' | 'npc')}
+                  >
+                    <option value="npc">NPC（由 KP 调度）</option>
+                    <option value="pc">PC（玩家角色）</option>
+                  </select>
+                  <select
+                    className="sandbox-select"
+                    value={newCharOwner}
+                    onChange={(e) => setNewCharOwner(e.target.value)}
+                  >
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        归属玩家：{a.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!newCharName.trim() || busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await onCreatePuppet({
+                          name: newCharName.trim(),
+                          roleType: newCharRole,
+                          titleLine: newCharTitle.trim() || undefined,
+                          ownerPlayerId: newCharOwner,
+                        });
+                        setNewCharName('');
+                        setNewCharTitle('');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <Plus size={14} />
+                    添加角色人偶
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

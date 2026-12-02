@@ -1,0 +1,386 @@
+import type { ObservableStore } from '../mvvm/observableStore';
+import type { AppModelState } from '../models/appStore';
+import type { CampaignRepository, PiStatusPayload } from '../models/campaignRepository';
+import {
+  createProviderId,
+  deriveGenericProviderName,
+  deriveProjectProviders,
+  normalizeModelProtocol,
+  normalizeProviderBaseUrl,
+  type ModelPickerViewModel,
+} from './modelPickerViewModel';
+import type {
+  AgentContextFileItem,
+  AgentLLMConfig,
+  AssetCategory,
+  AssetItem,
+  ExportFormat,
+  McpServerConfigItem,
+  ModelProviderConfig,
+  ModelRoutingConfig,
+  PuppetControlMode,
+  PuppetLLMConfig,
+} from '../types/trpg';
+
+export interface ManagementViewModel {
+  updateSettings: (
+    patch: Partial<ModelRoutingConfig> & {
+      applyToAllAgents?: boolean;
+      applyToAllPuppets?: boolean;
+    }
+  ) => Promise<void>;
+  upsertProjectProvider: (provider: ModelProviderConfig) => Promise<ModelProviderConfig[]>;
+  removeProjectProvider: (providerId: string) => Promise<ModelProviderConfig[]>;
+  updateProjectSettings: (patch: {
+    maxAutonomousTurns?: number;
+    humanControlMode?: PuppetControlMode;
+    diceRuleset?: import('../types/trpg').DiceRulesetId;
+  }) => Promise<void>;
+  saveCheckpoint: (label?: string) => Promise<void>;
+  restoreCheckpoint: (ckptId: string) => Promise<void>;
+  updateAgentConfig: (
+    agentId: string,
+    payload: {
+      llmConfig?: Partial<AgentLLMConfig>;
+      allowSelfEdit?: boolean;
+      plugins?: string[];
+      codemodeEnabled?: boolean | null;
+      mcpServers?: Record<string, McpServerConfigItem>;
+    }
+  ) => Promise<void>;
+  updateAgentProfile: (
+    agentId: string,
+    payload: {
+      name?: string;
+      bio?: string;
+      titleBadge?: string;
+      avatarUrl?: string;
+      accentColor?: string;
+      diceColor?: string;
+      archetype?: string;
+    }
+  ) => Promise<void>;
+  saveAgentWorkspaceFile: (agentId: string, path: string, content: string) => Promise<void>;
+  runAgentSelfEdit: (agentId: string, prompt?: string) => Promise<void>;
+  updatePuppetConfig: (
+    puppetId: string,
+    payload: {
+      description?: string;
+      personality?: string;
+      actingContract?: string;
+      titleLine?: string;
+      hp?: number;
+      cognition?: number;
+      condition?: string;
+      inventory?: string[];
+      llmConfig?: Partial<PuppetLLMConfig>;
+    }
+  ) => Promise<void>;
+  switchPuppetOutfit: (puppetId: string, outfitId: string) => Promise<void>;
+  addPuppetOutfit: (
+    puppetId: string,
+    newOutfit: {
+      name: string;
+      description: string;
+      avatarUrl: string;
+      visualPromptNote: string;
+    }
+  ) => Promise<void>;
+  updatePuppetVisual: (
+    puppetId: string,
+    payload: { avatarUrl?: string; turnaroundUrl?: string }
+  ) => Promise<void>;
+  bindAssetToPuppet: (
+    puppetId: string,
+    mode: 'avatar' | 'turnaround' | 'outfit',
+    asset: AssetItem
+  ) => Promise<void>;
+  bindAssetToPlayer: (agentId: string, asset: AssetItem) => Promise<void>;
+  createAgent: (payload: {
+    name: string;
+    archetype?: string;
+    titleBadge?: string;
+    boundPuppetId?: string;
+  }) => Promise<void>;
+  createPuppet: (payload: {
+    name: string;
+    roleType: 'pc' | 'npc';
+    titleLine?: string;
+    description?: string;
+    personality?: string;
+    ownerPlayerId?: string;
+  }) => Promise<void>;
+  uploadAsset: (params: {
+    file: File;
+    name: string;
+    category: AssetCategory;
+    description?: string;
+    tags?: string;
+  }) => Promise<void>;
+  importSillyTavernCard: (file: File) => Promise<void>;
+  importLore: (
+    worldInfo: Record<string, unknown>,
+    layer: 'L1_public' | 'L2_discovered' | 'L4_kp_secret'
+  ) => Promise<void>;
+  getExportPreview: (
+    format: ExportFormat
+  ) => Promise<{ filename: string; mime: string; content: string }>;
+  getPiStatus: () => Promise<PiStatusPayload>;
+  getPuppetContextFiles: (
+    puppetId: string
+  ) => Promise<{ puppetId: string; puppetName: string; contextFiles: AgentContextFileItem[] }>;
+  savePuppetContextFile: (
+    puppetId: string,
+    path: string,
+    content: string
+  ) => Promise<{ savedPath: string; scope: string; contextFiles: AgentContextFileItem[] }>;
+}
+
+export function createManagementViewModel(
+  store: ObservableStore<AppModelState>,
+  repo: CampaignRepository,
+  modelPickerVM?: Pick<ModelPickerViewModel, 'invalidateCatalog' | 'loadCatalog'>
+): ManagementViewModel {
+  const updateSettings: ManagementViewModel['updateSettings'] = async (patch) => {
+    const res = await repo.updateSettings(patch);
+    store.setState({ campaign: res.campaign });
+    if (
+      patch.providers !== undefined ||
+      patch.agentBaseUrl !== undefined ||
+      patch.puppetBaseUrl !== undefined ||
+      patch.fallbackBaseUrl !== undefined ||
+      patch.systemOne !== undefined
+    ) {
+      modelPickerVM?.invalidateCatalog();
+    }
+  };
+
+  const upsertProjectProvider: ManagementViewModel['upsertProjectProvider'] = async (provider) => {
+    const baseUrl = normalizeProviderBaseUrl(provider.baseUrl);
+    if (!baseUrl) {
+      throw new Error('供应商 Base URL 不能为空');
+    }
+    const existing = deriveProjectProviders(store.getState().campaign?.modelConfig);
+    const api = normalizeModelProtocol(provider.api);
+    const name = provider.name?.trim() || deriveGenericProviderName(baseUrl);
+    const trimmedId = provider.id?.trim();
+    const existingIdx = trimmedId ? existing.findIndex((p) => p.id === trimmedId) : -1;
+    const id =
+      existingIdx >= 0
+        ? existing[existingIdx].id
+        : trimmedId ||
+          createProviderId(
+            name,
+            baseUrl,
+            api,
+            new Set(existing.map((p) => p.id))
+          );
+
+    const normalized: ModelProviderConfig = {
+      id,
+      name,
+      api,
+      baseUrl,
+      apiKey: (provider.apiKey || '').trim(),
+      enabled: provider.enabled !== false,
+    };
+
+    const nextProviders =
+      existingIdx >= 0
+        ? existing.map((p, idx) => (idx === existingIdx ? normalized : p))
+        : [...existing, normalized];
+
+    await updateSettings({ providers: nextProviders });
+    modelPickerVM?.invalidateCatalog();
+    await modelPickerVM?.loadCatalog(true);
+    return nextProviders;
+  };
+
+  const removeProjectProvider: ManagementViewModel['removeProjectProvider'] = async (
+    providerId
+  ) => {
+    const existing = deriveProjectProviders(store.getState().campaign?.modelConfig);
+    const nextProviders = existing.filter((p) => p.id !== providerId);
+    await updateSettings({ providers: nextProviders });
+    modelPickerVM?.invalidateCatalog();
+    await modelPickerVM?.loadCatalog(true);
+    return nextProviders;
+  };
+
+  const updateProjectSettings: ManagementViewModel['updateProjectSettings'] = async (patch) => {
+    const res = await repo.updateProjectSettings(patch);
+    store.setState((prev) => ({
+      ...prev,
+      campaign: res.campaign,
+      controlMode: res.campaign.humanControlMode ?? prev.controlMode,
+    }));
+  };
+
+  const saveCheckpoint: ManagementViewModel['saveCheckpoint'] = async (label) => {
+    const res = await repo.saveCheckpoint(label);
+    store.setState({ checkpoints: res.checkpoints });
+  };
+
+  const restoreCheckpoint: ManagementViewModel['restoreCheckpoint'] = async (ckptId) => {
+    const res = await repo.restoreCheckpoint(ckptId);
+    store.setState({ campaign: res.campaign, settingsOpen: false });
+  };
+
+  const updateAgentConfig: ManagementViewModel['updateAgentConfig'] = async (
+    agentId,
+    payload
+  ) => {
+    const res = await repo.updateAgentConfig(agentId, payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const updateAgentProfile: ManagementViewModel['updateAgentProfile'] = async (
+    agentId,
+    payload
+  ) => {
+    const res = await repo.updateAgentProfile(agentId, payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const saveAgentWorkspaceFile: ManagementViewModel['saveAgentWorkspaceFile'] = async (
+    agentId,
+    path,
+    content
+  ) => {
+    const res = await repo.saveAgentWorkspaceFile(agentId, path, content);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const runAgentSelfEdit: ManagementViewModel['runAgentSelfEdit'] = async (
+    agentId,
+    prompt
+  ) => {
+    const res = await repo.triggerAgentSelfModify(agentId, prompt);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const updatePuppetConfig: ManagementViewModel['updatePuppetConfig'] = async (
+    puppetId,
+    payload
+  ) => {
+    const res = await repo.updatePuppetConfig(puppetId, payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const switchPuppetOutfit: ManagementViewModel['switchPuppetOutfit'] = async (
+    puppetId,
+    outfitId
+  ) => {
+    const res = await repo.switchOutfit(puppetId, { outfitId });
+    store.setState({ campaign: res.campaign });
+  };
+
+  const addPuppetOutfit: ManagementViewModel['addPuppetOutfit'] = async (
+    puppetId,
+    newOutfit
+  ) => {
+    const res = await repo.switchOutfit(puppetId, { newOutfit });
+    store.setState({ campaign: res.campaign });
+  };
+
+  const updatePuppetVisual: ManagementViewModel['updatePuppetVisual'] = async (
+    puppetId,
+    payload
+  ) => {
+    const res = await repo.updatePuppetVisuals(puppetId, payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const bindAssetToPuppet: ManagementViewModel['bindAssetToPuppet'] = async (
+    puppetId,
+    mode,
+    asset
+  ) => {
+    if (mode === 'turnaround') {
+      await updatePuppetVisual(puppetId, { turnaroundUrl: asset.url });
+    } else if (mode === 'outfit') {
+      await addPuppetOutfit(puppetId, {
+        name: asset.name,
+        description: asset.description || '从素材库绑定的剧情服装',
+        avatarUrl: asset.url,
+        visualPromptNote: asset.description || `穿着「${asset.name}」造型`,
+      });
+    } else {
+      await updatePuppetVisual(puppetId, { avatarUrl: asset.url });
+    }
+  };
+
+  const bindAssetToPlayer: ManagementViewModel['bindAssetToPlayer'] = async (
+    agentId,
+    asset
+  ) => {
+    await updateAgentProfile(agentId, { avatarUrl: asset.url });
+  };
+
+  const createAgent: ManagementViewModel['createAgent'] = async (payload) => {
+    const res = await repo.createAgent(payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const createPuppet: ManagementViewModel['createPuppet'] = async (payload) => {
+    const res = await repo.createPuppet(payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const uploadAsset: ManagementViewModel['uploadAsset'] = async (params) => {
+    const res = await repo.uploadAsset(params);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const importSillyTavernCard: ManagementViewModel['importSillyTavernCard'] = async (file) => {
+    const res = await repo.importSillyTavernCard(file);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const importLore: ManagementViewModel['importLore'] = async (worldInfo, layer) => {
+    const res = await repo.importWorldInfo(worldInfo, layer);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const getExportPreview: ManagementViewModel['getExportPreview'] = (format) =>
+    repo.getExportPreview(format, store.getState().userRole);
+
+  const getPiStatus: ManagementViewModel['getPiStatus'] = () => repo.getPiStatus();
+
+  const getPuppetContextFiles: ManagementViewModel['getPuppetContextFiles'] = (puppetId) =>
+    repo.getPuppetContextFiles(puppetId);
+
+  const savePuppetContextFile: ManagementViewModel['savePuppetContextFile'] = (
+    puppetId,
+    path,
+    content
+  ) => repo.savePuppetContextFile(puppetId, path, content);
+
+  return {
+    updateSettings,
+    upsertProjectProvider,
+    removeProjectProvider,
+    updateProjectSettings,
+    saveCheckpoint,
+    restoreCheckpoint,
+    updateAgentConfig,
+    updateAgentProfile,
+    saveAgentWorkspaceFile,
+    runAgentSelfEdit,
+    updatePuppetConfig,
+    switchPuppetOutfit,
+    addPuppetOutfit,
+    updatePuppetVisual,
+    bindAssetToPuppet,
+    bindAssetToPlayer,
+    createAgent,
+    createPuppet,
+    uploadAsset,
+    importSillyTavernCard,
+    importLore,
+    getExportPreview,
+    getPiStatus,
+    getPuppetContextFiles,
+    savePuppetContextFile,
+  };
+}

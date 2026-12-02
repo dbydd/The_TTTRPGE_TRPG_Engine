@@ -1,0 +1,117 @@
+:root {
+  /* Nocturnal Municipal Zoo Signage & Field Desk Palette */
+  --bg-canvas: #0c1210;
+  --bg-panel: #121a17;
+  --bg-surface: #192420;
+  --bg-elevated: #202e29;
+  --bg-input: #0d1512;
+
+  --border-subtle: rgba(218, 232, 224, 0.11);
+  --border-strong: rgba(218, 232, 224, 0.22);
+
+  --text-primary: #edf3ef;
+  --text-secondary: #c0cfc8;
+  --text-muted: #91a69d;
+
+  /* Single primary signage ochre accent + semantic bridge/hazard tones */
+  --accent: #dfa12b;
+  --accent-hover: #ebb03e;
+  --accent-ink: #0c1210;
+  --accent-soft: rgba(223, 161, 43, 0.14);
+
+  --bridge: #44b5ad;
+  --bridge-soft: rgba(68, 181, 173, 0.14);
+
+  --hazard: #e25c5c;
+  --hazard-soft: rgba(226, 92, 92, 0.14);
+
+  --safe: #57bc85;
+  --safe-soft: rgba(87, 188, 133, 0.14);
+
+  /* Strict 2-family typography */
+  --font-serif: 'Newsreader', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  --font-sans: 'IBM Plex Sans', 'Noto Sans SC', 'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Strict 3 body sizes (>= 13px everywhere) */
+  --text-heading: 1.0625rem;
+  --text-body: 0.9375rem;
+  --text-sm: 0.8125rem;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 160ms;
+  --t-med: 220ms;
+
+  /* Radii & layout geometry */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --topbar-h: 52px;
+  --mobile-topbar-h: 48px;
+  --mobile-bottombar-h: 60px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(218, 232, 224, 0.16);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(218, 232, 224, 0.28);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
