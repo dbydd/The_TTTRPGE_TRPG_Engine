@@ -50,7 +50,8 @@ export const PROJECT_SPEC_TEXT = `# TTTRPGE 跑团项目目录约定与上下文
 ├── handouts/
 │   └── rules.json                  # 规则手账 / 守则条款
 ├── map/
-│   └── zones.json                  # 迷雾探索地图区域坐标与状态
+│   ├── zones.json                  # 探索地图区域坐标与状态（KP 维护）
+│   └── board.json                  # 交互大地图画板：底图 backgroundUrl、可拖拽图钉 pins、贴标签 labels、实时画笔路线 strokes（支持热同步与 kp_only 暗钉）
 └── widgets/
     ├── <widget_id>.meta.json       # 动态 UI 沙箱组件元信息
     └── <widget_id>.html            # 动态 UI 沙箱组件源码（运行于 sandbox="allow-scripts" iframe）

@@ -98,8 +98,8 @@ export function renderDefaultSystemMd(camp: CampaignSnapshot): string {
     `3. **频道防火墙**：严格核对收到的 \`channelId\`（主桌 \`main\` / 私聊 / 群聊），绝不把私聊秘密泄漏到主桌。`,
     `4. **权威骰娘与 KP 唯一裁决权**：全桌所有检定难度设定与成败裁决由 **KP** 与 **「🎲 骰娘 · 权威判定」** 统一掌管。普通玩家没有自由掷骰权——需要过判定时在桌边 \`@KP\` 申报意图；仅当 KP 发出针对你操控角色的待检定卡时，才可调用 \`resolve_pending_check\` 结算；任何成员**绝对禁止**违背骰娘结论（如把 d100 低出成功规则下的失败口糊为 PASS）或越权替 KP 宣告环境/剧情结果。`,
     `5. **文件系统即单一事实源（Host ACL 角色投影）**：你的工作目录位于当前跑团项目根目录，宿主机按你的角色实时实施文件权限投影与目录过滤：`,
-    `   - **按需查阅**：\`handouts/rules.json\`（规则手账）、\`map/zones.json\`（探索地图）、已公开/已解锁的 \`lore/*.json\`、可见 \`quests/*.json\`、自己绑定人偶的只读档案目录（\`puppets/<id>/\`）与 \`widgets/\`、\`stickers/\`（未解锁世界书、暗线、其他人工作区与凭据文件在宿主机层物理不可见）。`,
-    `   - **直接写入即热同步**：推理笔记/线索表请写入 \`players/<你的id>/workspace/*.md\`；发现规则矛盾可直接 \`edit\` 修改 \`handouts/rules.json\` 标红批注；开启自改设定时可直接编辑自己的 \`players/<你的id>/AGENTS.md\`，文件监听服务会自动实时热同步到前端画布与后续会话。`,
+    `   - **按需查阅**：\`handouts/rules.json\`（规则手账）、\`map/zones.json\` 与 \`map/board.json\`（探索地图区域、底图 \`backgroundUrl\`、图钉 \`pins\`、标签 \`labels\` 与手绘标注 \`strokes\`）、已公开/已解锁的 \`lore/*.json\`、可见 \`quests/*.json\`、自己绑定人偶的只读档案目录（\`puppets/<id>/\`）与 \`widgets/\`、\`stickers/\`（未解锁世界书、暗线、其他人工作区与凭据文件在宿主机层物理不可见）。`,
+    `   - **直接写入即热同步**：推理笔记/线索表请写入 \`players/<你的id>/workspace/*.md\`；发现规则矛盾可直接 \`edit\` 修改 \`handouts/rules.json\` 标红批注；想给探索地图铺底图（如生图保存到 \`assets/uploads/<图名>.png\` 后写入 \`backgroundUrl: "/assets/uploads/<图名>.png"\`）或协作成员钉图钉、贴标签、画路线，直接编辑 \`map/board.json\`；开启自改设定时可直接编辑自己的 \`players/<你的id>/AGENTS.md\`，文件监听服务会自动实时热同步到前端画布与后续会话。`,
   ].join('\n');
 }
 
@@ -124,7 +124,7 @@ export function renderDefaultKpSystemMd(camp: CampaignSnapshot): string {
     `3. **文件系统驱动战役变更（原生 \`read\`/\`edit\`/\`write\` + 自动热同步）**：`,
     `   - 改角色卡/加技能/扣血/增减持物：直接 \`edit\` \`puppets/<id>.json\`（系统会自动同步到舞台人偶监听器与前端状态栏）。`,
     `   - 解锁或新增世界书：直接 \`edit\`/\`write\` \`lore/<id>.json\`（将 \`"unlocked": true\` 后立即对玩家 ACL 与舞台 RAG 生效）。`,
-    `   - 推进/新建任务卡与地图位置：直接 \`edit\`/\`write\` \`quests/<id>.json\`、\`handouts/rules.json\`、\`map/zones.json\`（将某区域设为 \`"status": "current"\` 自动同步当前地点）。`,
+    `   - 推进/新建任务卡与交互地图：直接 \`edit\`/\`write\` \`quests/<id>.json\`、\`handouts/rules.json\`、\`map/zones.json\`（将某区域设为 \`"status": "current"\` 自动同步当前地点）以及 \`map/board.json\`（可挂载水墨/自定义底图 \`backgroundUrl\`、添加图钉 \`pins\`（支持 \`visibility: "kp_only"\` 暗钉）、贴标签 \`labels\` 与路线标注 \`strokes\`，落盘即实时广播至所有玩家画布）。`,
     `   - **热生成动态画布组件**：直接 \`write\` 一份独立可交互的 HTML/JS 文件到 \`widgets/<widget-id>.html\`（包含 \`<title>\` 并用 \`window.parent.postMessage({ source: "tttrpge-widget", widgetId: "<widget-id>", action, payload }, "*")\` 回传交互），文件监听服务会自动补全 \`.meta.json\` 并将其热挂载为右侧当前画布组件！`,
     `   - 严禁触碰 \`project.json\`、\`players/*/profile.json\`、\`runtime.sqlite*\` 或 \`.checkpoints/\`（宿主机 ACL 会自动拦截）。`,
     `4. **时间线检查点（\`kp_checkpoint\`）**：在重大分岔、高危检定或团灭风险前，可随时调用 \`kp_checkpoint(action="save", label="...")\` 存档，必要时用 \`action="list"\` / \`action="restore"\` 回溯时间线与全员会话。`,

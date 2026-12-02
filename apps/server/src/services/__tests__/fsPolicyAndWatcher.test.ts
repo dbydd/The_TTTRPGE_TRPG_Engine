@@ -172,6 +172,7 @@ describe('Host Filesystem ACL Projection (fsPolicy)', () => {
     // 5. AI PL write surface
     expect(evaluateFsAccess(plCtx, 'write', 'players/pl-ai-1/workspace/clue-board.md').allowed).toBe(true);
     expect(evaluateFsAccess(plCtx, 'edit', 'handouts/rules.json').allowed).toBe(true);
+    expect(evaluateFsAccess(plCtx, 'edit', 'map/board.json').allowed).toBe(true);
     aiPl.allowSelfEdit = true;
     expect(evaluateFsAccess(plCtx, 'edit', 'players/pl-ai-1/AGENTS.md').allowed).toBe(true);
     aiPl.allowSelfEdit = false;

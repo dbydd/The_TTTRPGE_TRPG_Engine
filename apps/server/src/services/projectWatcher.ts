@@ -276,6 +276,7 @@ export class ProjectWatcherService {
 
     let shouldReloadCampaign = false;
     let mapZonesChanged = false;
+    let mapBoardChanged = false;
     let puppetsJsonChanged = false;
     let contextFilesChanged = false;
     let disposeKpOnly = false;
@@ -337,6 +338,11 @@ export class ProjectWatcherService {
       }
       if (rel === 'map/zones.json') {
         mapZonesChanged = true;
+        shouldReloadCampaign = true;
+        continue;
+      }
+      if (rel === 'map/board.json') {
+        mapBoardChanged = true;
         shouldReloadCampaign = true;
         continue;
       }
@@ -479,6 +485,12 @@ export class ProjectWatcherService {
           needsSave = true;
         }
       }
+    }
+    if (mapBoardChanged && !notice) {
+      notice = {
+        text: '探索地图底图 / 图钉标注已实时热同步',
+        targetTab: 'canvas',
+      };
     }
 
     // 3. Ensure any newly created puppet JSON gets a PUPPET.md dossier & sync state hooks

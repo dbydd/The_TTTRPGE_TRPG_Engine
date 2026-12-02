@@ -239,7 +239,7 @@ function evaluatePlayerAccess(
     if (relPosix.startsWith(`${selfWorkspacePrefix}/`)) {
       return { allowed: true, relPosix };
     }
-    if (relPosix === 'handouts/rules.json') {
+    if (relPosix === 'handouts/rules.json' || relPosix === 'map/board.json') {
       return { allowed: true, relPosix };
     }
     if (relPosix === selfAgentsMd) {
@@ -255,7 +255,7 @@ function evaluatePlayerAccess(
     return {
       allowed: false,
       relPosix,
-      reason: `权限拦截：玩家「${agent.name}」仅可写入 ${selfWorkspacePrefix}/、handouts/rules.json${
+      reason: `权限拦截：玩家「${agent.name}」仅可写入 ${selfWorkspacePrefix}/、handouts/rules.json、map/board.json${
         agent.allowSelfEdit ? ` 或 ${selfAgentsMd}` : ''
       }（拒绝写入：${relPosix || '.'}）。`,
     };

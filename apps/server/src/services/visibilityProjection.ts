@@ -101,6 +101,15 @@ export function projectCampaignForRole(
     return rest;
   });
 
+  const mapBoard = camp.mapBoard
+    ? {
+        ...camp.mapBoard,
+        pins: (camp.mapBoard.pins || []).filter((p) => p.visibility !== 'kp_only'),
+        strokes: (camp.mapBoard.strokes || []).filter((s) => s.visibility !== 'kp_only'),
+        labels: (camp.mapBoard.labels || []).filter((l) => l.visibility !== 'kp_only'),
+      }
+    : undefined;
+
   return {
     ...camp,
     channels,
@@ -109,6 +118,7 @@ export function projectCampaignForRole(
     quests,
     agents,
     stageEntries,
+    ...(mapBoard ? { mapBoard } : {}),
   };
 }
 

@@ -326,6 +326,66 @@ export interface MapZone {
   rulesHint: string;
 }
 
+export type MapPinIcon = 'pin' | 'flag' | 'skull' | 'star' | 'eye' | 'camp' | 'quest' | 'note';
+
+export interface MapPin {
+  id: string;
+  x: number;
+  y: number;
+  label: string;
+  note?: string;
+  tags: string[];
+  color: string;
+  icon?: MapPinIcon;
+  authorId: string;
+  authorName: string;
+  authorRole: 'kp' | 'pl';
+  visibility: 'all' | 'kp_only';
+  linkedZoneId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MapStroke {
+  id: string;
+  points: Array<{ x: number; y: number }>;
+  color: string;
+  width: number;
+  dashed?: boolean;
+  label?: string;
+  authorId: string;
+  authorName: string;
+  visibility: 'all' | 'kp_only';
+  createdAt: string;
+}
+
+export interface MapTextLabel {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  color: string;
+  fontSize?: number;
+  badge?: boolean;
+  authorId: string;
+  authorName: string;
+  visibility: 'all' | 'kp_only';
+  createdAt: string;
+}
+
+export interface MapBoardData {
+  title?: string;
+  backgroundUrl?: string;
+  backgroundOpacity?: number;
+  width: number;
+  height: number;
+  showGrid?: boolean;
+  showZones?: boolean;
+  pins: MapPin[];
+  strokes: MapStroke[];
+  labels: MapTextLabel[];
+}
+
 export interface SandboxWidgetSpec {
   id: string;
   title: string;
@@ -433,6 +493,7 @@ export interface CampaignSnapshot {
   tableMessages: TableMessage[];
   rules: RuleClause[];
   zones: MapZone[];
+  mapBoard?: MapBoardData;
   quests: QuestCard[];
   assets: AssetItem[];
   widgets: SandboxWidgetSpec[];

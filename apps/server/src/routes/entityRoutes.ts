@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeMapBoard } from '../db/projectManager';
 import {
   listPuppetContextFiles,
   saveAgentEditableFile,
@@ -16,6 +17,7 @@ import {
 import { jsonResponse, safeExtFromMime } from '../http/responses';
 import {
   buildDefaultAvatarSvg,
+  getHumanAgent,
   getKpAgent,
   nowLabel,
   type ServerContext,
@@ -25,6 +27,12 @@ import type {
   AgentLLMConfig,
   AssetCategory,
   AssetItem,
+  MapBoardData,
+  MapPin,
+  MapPinIcon,
+  MapStroke,
+  MapTextLabel,
+  MapZone,
   McpServerConfigItem,
   PiAgentProfile,
   PuppetCard,
@@ -689,6 +697,442 @@ export async function handleEntityRoutes(
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
     return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  // ---- Interactive Map Board (Background, Pins, Labels, Freehand Strokes, Zones) ----
+  const mapAuthor = (camp: ReturnType<ReturnType<typeof ctx.projects.getStore>['load']>) => {
+    if (viewerRole === 'human_kp') {
+      const kp = getKpAgent(camp);
+      return { id: kp?.id || 'kp-core', name: kp?.name || 'KP', role: 'kp' as const };
+    }
+    const human = getHumanAgent(camp);
+    return { id: human?.id || 'pl-human', name: human?.name || '你', role: 'pl' as const };
+  };
+
+  if (req.method === 'PATCH' && pathname === '/api/map/board') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可修改地图画板' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as Partial<
+      Pick<MapBoardData, 'title' | 'backgroundUrl' | 'backgroundOpacity' | 'width' | 'height' | 'showGrid' | 'showZones'>
+    >;
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    if (typeof body.title === 'string') board.title = body.title.trim() || board.title;
+    if (typeof body.backgroundUrl === 'string') board.backgroundUrl = body.backgroundUrl.trim();
+    if (typeof body.backgroundOpacity === 'number' && Number.isFinite(body.backgroundOpacity)) {
+      board.backgroundOpacity = Math.max(0.1, Math.min(1, body.backgroundOpacity));
+    }
+    if (typeof body.width === 'number' && Number.isFinite(body.width) && body.width >= 300) {
+      board.width = Math.min(4800, Math.round(body.width));
+    }
+    if (typeof body.height === 'number' && Number.isFinite(body.height) && body.height >= 240) {
+      board.height = Math.min(3600, Math.round(body.height));
+    }
+    if (typeof body.showGrid === 'boolean') board.showGrid = body.showGrid;
+    if (typeof body.showZones === 'boolean') board.showZones = body.showZones;
+    camp.mapBoard = board;
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/map/background') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可上传地图底图' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const formData = await req.formData();
+    const file = formData.get('file');
+    if (!(file instanceof File)) {
+      return jsonResponse({ error: '请选择一张图片作为地图底图' }, 400);
+    }
+    const ext = safeExtFromMime(file.type, file.name);
+    const filename = `map-bg-${Date.now().toString(36)}${ext}`;
+    const uploadsDir = path.join(store.projectDir, 'assets', 'uploads');
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    const absPath = path.join(uploadsDir, filename);
+    const buf = new Uint8Array(await file.arrayBuffer());
+    fs.writeFileSync(absPath, buf);
+    const urlPath = `/assets/uploads/${filename}`;
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    board.backgroundUrl = urlPath;
+    camp.mapBoard = board;
+    camp.assets.push({
+      id: `asset-map-${Date.now().toString(36)}`,
+      name: `地图底图 · ${file.name.replace(/\.[^.]+$/, '') || filename}`,
+      category: 'scene_bg',
+      url: urlPath,
+      tags: ['地图底图'],
+      description: '上传至交互探索地图的背景底图',
+      createdAt: new Date().toISOString(),
+    });
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({
+      backgroundUrl: urlPath,
+      campaign: projectCampaignForRole(camp, viewerRole),
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/map/pins') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可钉图钉' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      x: number;
+      y: number;
+      label: string;
+      note?: string;
+      tags?: string[];
+      color?: string;
+      icon?: MapPinIcon;
+      visibility?: 'all' | 'kp_only';
+      linkedZoneId?: string;
+    };
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    const author = mapAuthor(camp);
+    const now = new Date().toISOString();
+    const pin: MapPin = {
+      id: `pin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      x: Math.round(Number(body.x) || 0),
+      y: Math.round(Number(body.y) || 0),
+      label: (body.label || '标记点').trim().slice(0, 60),
+      note: typeof body.note === 'string' ? body.note.trim().slice(0, 800) : '',
+      tags: Array.isArray(body.tags)
+        ? [...new Set(body.tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 10)
+        : [],
+      color: typeof body.color === 'string' && body.color.trim() ? body.color.trim() : '#dfa12b',
+      icon: body.icon || 'pin',
+      authorId: author.id,
+      authorName: author.name,
+      authorRole: author.role,
+      visibility: viewerRole === 'human_kp' && body.visibility === 'kp_only' ? 'kp_only' : 'all',
+      linkedZoneId: body.linkedZoneId?.trim() || undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    board.pins.push(pin);
+    camp.mapBoard = board;
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ pin, campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  const mapPinMatch = pathname.match(/^\/api\/map\/pins\/([^/]+)$/);
+  if (mapPinMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可编辑图钉' }, 403);
+    }
+    const pinId = decodeURIComponent(mapPinMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    const idx = board.pins.findIndex((p) => p.id === pinId);
+    if (idx < 0) return jsonResponse({ error: '未找到指定图钉' }, 404);
+    if (board.pins[idx].visibility === 'kp_only' && viewerRole !== 'human_kp') {
+      return jsonResponse({ error: '无权操作 KP 暗钉' }, 403);
+    }
+
+    if (req.method === 'PATCH') {
+      const body = (await req.json()) as Partial<
+        Pick<MapPin, 'x' | 'y' | 'label' | 'note' | 'tags' | 'color' | 'icon' | 'visibility' | 'linkedZoneId'>
+      >;
+      const existing = board.pins[idx];
+      board.pins[idx] = {
+        ...existing,
+        ...(typeof body.x === 'number' && Number.isFinite(body.x) ? { x: Math.round(body.x) } : {}),
+        ...(typeof body.y === 'number' && Number.isFinite(body.y) ? { y: Math.round(body.y) } : {}),
+        ...(typeof body.label === 'string' && body.label.trim()
+          ? { label: body.label.trim().slice(0, 60) }
+          : {}),
+        ...(typeof body.note === 'string' ? { note: body.note.trim().slice(0, 800) } : {}),
+        ...(Array.isArray(body.tags)
+          ? { tags: [...new Set(body.tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 10) }
+          : {}),
+        ...(typeof body.color === 'string' && body.color.trim() ? { color: body.color.trim() } : {}),
+        ...(body.icon ? { icon: body.icon } : {}),
+        ...(body.visibility && viewerRole === 'human_kp' ? { visibility: body.visibility } : {}),
+        ...(body.linkedZoneId !== undefined ? { linkedZoneId: body.linkedZoneId || undefined } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      camp.mapBoard = board;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ pin: board.pins[idx], campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (req.method === 'DELETE') {
+      board.pins.splice(idx, 1);
+      camp.mapBoard = board;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/map/labels') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可贴标签' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      x: number;
+      y: number;
+      text: string;
+      color?: string;
+      fontSize?: number;
+      badge?: boolean;
+      visibility?: 'all' | 'kp_only';
+    };
+    const text = (body.text || '').trim();
+    if (!text) return jsonResponse({ error: '标签内容不能为空' }, 400);
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    const author = mapAuthor(camp);
+    const label: MapTextLabel = {
+      id: `lbl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      x: Math.round(Number(body.x) || 0),
+      y: Math.round(Number(body.y) || 0),
+      text: text.slice(0, 80),
+      color: typeof body.color === 'string' && body.color.trim() ? body.color.trim() : '#dfa12b',
+      fontSize:
+        typeof body.fontSize === 'number' && Number.isFinite(body.fontSize)
+          ? Math.max(10, Math.min(36, Math.round(body.fontSize)))
+          : 14,
+      badge: body.badge !== false,
+      authorId: author.id,
+      authorName: author.name,
+      visibility: viewerRole === 'human_kp' && body.visibility === 'kp_only' ? 'kp_only' : 'all',
+      createdAt: new Date().toISOString(),
+    };
+    board.labels.push(label);
+    camp.mapBoard = board;
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ label, campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  const mapLabelMatch = pathname.match(/^\/api\/map\/labels\/([^/]+)$/);
+  if (mapLabelMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可编辑标签' }, 403);
+    }
+    const labelId = decodeURIComponent(mapLabelMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    const idx = board.labels.findIndex((l) => l.id === labelId);
+    if (idx < 0) return jsonResponse({ error: '未找到指定标签' }, 404);
+    if (board.labels[idx].visibility === 'kp_only' && viewerRole !== 'human_kp') {
+      return jsonResponse({ error: '无权操作 KP 暗标签' }, 403);
+    }
+
+    if (req.method === 'PATCH') {
+      const body = (await req.json()) as Partial<
+        Pick<MapTextLabel, 'x' | 'y' | 'text' | 'color' | 'fontSize' | 'badge' | 'visibility'>
+      >;
+      const existing = board.labels[idx];
+      board.labels[idx] = {
+        ...existing,
+        ...(typeof body.x === 'number' && Number.isFinite(body.x) ? { x: Math.round(body.x) } : {}),
+        ...(typeof body.y === 'number' && Number.isFinite(body.y) ? { y: Math.round(body.y) } : {}),
+        ...(typeof body.text === 'string' && body.text.trim()
+          ? { text: body.text.trim().slice(0, 80) }
+          : {}),
+        ...(typeof body.color === 'string' && body.color.trim() ? { color: body.color.trim() } : {}),
+        ...(typeof body.fontSize === 'number' && Number.isFinite(body.fontSize)
+          ? { fontSize: Math.max(10, Math.min(36, Math.round(body.fontSize))) }
+          : {}),
+        ...(typeof body.badge === 'boolean' ? { badge: body.badge } : {}),
+        ...(body.visibility && viewerRole === 'human_kp' ? { visibility: body.visibility } : {}),
+      };
+      camp.mapBoard = board;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        label: board.labels[idx],
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+
+    if (req.method === 'DELETE') {
+      board.labels.splice(idx, 1);
+      camp.mapBoard = board;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/map/strokes') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可绘制标注' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      points: Array<{ x: number; y: number }>;
+      color?: string;
+      width?: number;
+      dashed?: boolean;
+      label?: string;
+      visibility?: 'all' | 'kp_only';
+    };
+    const pts = Array.isArray(body.points)
+      ? body.points
+          .filter((p) => p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
+          .slice(0, 600)
+          .map((p) => ({ x: Math.round(Number(p.x)), y: Math.round(Number(p.y)) }))
+      : [];
+    if (pts.length < 2) {
+      return jsonResponse({ error: '标注路径至少需要 2 个坐标点' }, 400);
+    }
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    const author = mapAuthor(camp);
+    const stroke: MapStroke = {
+      id: `stk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      points: pts,
+      color: typeof body.color === 'string' && body.color.trim() ? body.color.trim() : '#e25c5c',
+      width:
+        typeof body.width === 'number' && Number.isFinite(body.width)
+          ? Math.max(1, Math.min(14, Number(body.width)))
+          : 3,
+      dashed: Boolean(body.dashed),
+      label: typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 40) : undefined,
+      authorId: author.id,
+      authorName: author.name,
+      visibility: viewerRole === 'human_kp' && body.visibility === 'kp_only' ? 'kp_only' : 'all',
+      createdAt: new Date().toISOString(),
+    };
+    board.strokes.push(stroke);
+    camp.mapBoard = board;
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ stroke, campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  const mapStrokeMatch = pathname.match(/^\/api\/map\/strokes\/([^/]+)$/);
+  if (req.method === 'DELETE' && mapStrokeMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可删除标注' }, 403);
+    }
+    const strokeId = decodeURIComponent(mapStrokeMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+    if (strokeId === 'last') {
+      for (let i = board.strokes.length - 1; i >= 0; i--) {
+        if (board.strokes[i].visibility === 'kp_only' && viewerRole !== 'human_kp') continue;
+        board.strokes.splice(i, 1);
+        break;
+      }
+    } else if (strokeId === 'all') {
+      board.strokes =
+        viewerRole === 'human_kp'
+          ? []
+          : board.strokes.filter((s) => s.visibility === 'kp_only');
+    } else {
+      const idx = board.strokes.findIndex((s) => s.id === strokeId);
+      if (idx < 0) return jsonResponse({ error: '未找到指定标注笔迹' }, 404);
+      if (board.strokes[idx].visibility === 'kp_only' && viewerRole !== 'human_kp') {
+        return jsonResponse({ error: '无权删除 KP 暗标' }, 403);
+      }
+      board.strokes.splice(idx, 1);
+    }
+    camp.mapBoard = board;
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/map/zones') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可新建地图区域' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as Partial<MapZone>;
+    const camp = store.load();
+    const zone: MapZone = {
+      id: `zone-${Date.now().toString(36)}`,
+      name: (body.name || '新探索区域').trim().slice(0, 48),
+      x: Math.round(Number(body.x) || 120),
+      y: Math.round(Number(body.y) || 120),
+      w: Math.max(80, Math.round(Number(body.w) || 160)),
+      h: Math.max(54, Math.round(Number(body.h) || 96)),
+      status:
+        body.status === 'current' ||
+        body.status === 'explored' ||
+        body.status === 'hazard' ||
+        body.status === 'fog'
+          ? body.status
+          : 'explored',
+      summary: (body.summary || '待补充区域描述。').trim(),
+      rulesHint: (body.rulesHint || '').trim(),
+    };
+    if (zone.status === 'current') {
+      camp.zones = camp.zones.map((z) =>
+        z.status === 'current' ? { ...z, status: 'explored' } : z
+      );
+      camp.currentLocation = zone.name.replace('（当前位置）', '').trim() || zone.name;
+    }
+    camp.zones.push(zone);
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ zone, campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  const mapZoneMatch = pathname.match(/^\/api\/map\/zones\/([^/]+)$/);
+  if (mapZoneMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可修改区域' }, 403);
+    }
+    const zoneId = decodeURIComponent(mapZoneMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const idx = camp.zones.findIndex((z) => z.id === zoneId);
+    if (idx < 0) return jsonResponse({ error: '未找到指定区域' }, 404);
+
+    if (req.method === 'PATCH') {
+      const body = (await req.json()) as Partial<MapZone>;
+      const updated: MapZone = {
+        ...camp.zones[idx],
+        ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name.trim().slice(0, 48) } : {}),
+        ...(typeof body.x === 'number' && Number.isFinite(body.x) ? { x: Math.round(body.x) } : {}),
+        ...(typeof body.y === 'number' && Number.isFinite(body.y) ? { y: Math.round(body.y) } : {}),
+        ...(typeof body.w === 'number' && Number.isFinite(body.w) ? { w: Math.max(60, Math.round(body.w)) } : {}),
+        ...(typeof body.h === 'number' && Number.isFinite(body.h) ? { h: Math.max(40, Math.round(body.h)) } : {}),
+        ...(body.status === 'current' ||
+        body.status === 'explored' ||
+        body.status === 'hazard' ||
+        body.status === 'fog'
+          ? { status: body.status }
+          : {}),
+        ...(typeof body.summary === 'string' ? { summary: body.summary.trim() } : {}),
+        ...(typeof body.rulesHint === 'string' ? { rulesHint: body.rulesHint.trim() } : {}),
+      };
+      if (updated.status === 'current') {
+        camp.zones = camp.zones.map((z, i) =>
+          i !== idx && z.status === 'current' ? { ...z, status: 'explored' } : z
+        );
+        camp.currentLocation = updated.name.replace('（当前位置）', '').trim() || updated.name;
+      }
+      camp.zones[idx] = updated;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ zone: updated, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (req.method === 'DELETE') {
+      camp.zones.splice(idx, 1);
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+    }
   }
 
   if (req.method === 'PATCH' && pathname === '/api/quests/toggle') {

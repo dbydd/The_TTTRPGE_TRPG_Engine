@@ -10,10 +10,8 @@ cd "$REPO_ROOT"
 echo "[1/3] Building frontend bundle (apps/web/dist)..."
 bun --cwd apps/web build
 
-echo "[2/3] Compiling native tttrpge binary..."
-mkdir -p "$REPO_ROOT/dist"
-bun build --compile "$REPO_ROOT/apps/server/src/index.ts" --outfile "$REPO_ROOT/dist/tttrpge"
-rm -f "$REPO_ROOT"/.*.bun-build
+echo "[2/3] Compiling native tttrpge binary (with embedded QuickJS WASI & codemode worker)..."
+bun "$REPO_ROOT/scripts/build-cli.ts"
 
 echo "[3/3] Installing self-contained CLI bundle to $INSTALL_DIR and linking into $BIN_DIR/tttrpge..."
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
@@ -22,7 +20,21 @@ cp "$REPO_ROOT/dist/tttrpge" "$INSTALL_DIR/tttrpge"
 chmod +x "$INSTALL_DIR/tttrpge"
 cp -R "$REPO_ROOT/apps/web/dist" "$INSTALL_DIR/web"
 cp -R "$REPO_ROOT/apps/server/data/assets/stickers" "$INSTALL_DIR/stickers"
+
+# Also place companion WASM binaries next to the executable (photon image resize + quickjs fallback)
+PHOTON_WASM="$(find "$REPO_ROOT/node_modules" -name 'photon_rs_bg.wasm' 2>/dev/null | head -n 1 || true)"
+if [[ -n "$PHOTON_WASM" && -f "$PHOTON_WASM" ]]; then
+  cp "$PHOTON_WASM" "$INSTALL_DIR/photon_rs_bg.wasm"
+fi
+QUICKJS_WASM="$(find "$REPO_ROOT/node_modules" -path '*quickjs-wasi*/quickjs.wasm' 2>/dev/null | head -n 1 || true)"
+if [[ -n "$QUICKJS_WASM" && -f "$QUICKJS_WASM" ]]; then
+  cp "$QUICKJS_WASM" "$INSTALL_DIR/quickjs.wasm"
+fi
+
 ln -sfn "$INSTALL_DIR/tttrpge" "$BIN_DIR/tttrpge"
+
+echo "[verify] Running codemode + QuickJS WASI self-test inside installed binary..."
+(cd /tmp && "$BIN_DIR/tttrpge" --self-test-codemode)
 
 echo ""
 echo "Installed successfully:"

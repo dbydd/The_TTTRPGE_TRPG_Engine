@@ -12,6 +12,7 @@ import type {
   ChatChannel,
   DirectorFrameSnapshot,
   LoreEntry,
+  MapBoardData,
   MapZone,
   ModelRoutingConfig,
   PiAgentProfile,
@@ -124,6 +125,53 @@ export function extractWidgetMetadataFromHtml(
     title: rawTitle || id,
     author: 'KP / 文件系统热挂载',
     description,
+  };
+}
+
+export function createDefaultMapBoard(zones: MapZone[], title?: string): MapBoardData {
+  const maxX = zones.length > 0 ? Math.max(...zones.map((z) => z.x + z.w + 80)) : 0;
+  const maxY = zones.length > 0 ? Math.max(...zones.map((z) => z.y + z.h + 80)) : 0;
+  return {
+    title: title ? `${title} · 交互舆图` : '交互探索地图',
+    backgroundUrl: '',
+    backgroundOpacity: 0.92,
+    width: Math.max(1200, Math.ceil(maxX)),
+    height: Math.max(780, Math.ceil(maxY)),
+    showGrid: true,
+    showZones: true,
+    pins: [],
+    strokes: [],
+    labels: [],
+  };
+}
+
+export function normalizeMapBoard(
+  raw: Partial<MapBoardData> | null | undefined,
+  zones: MapZone[],
+  title?: string
+): MapBoardData {
+  const base = createDefaultMapBoard(zones, title);
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title : base.title,
+    backgroundUrl: typeof raw.backgroundUrl === 'string' ? raw.backgroundUrl.trim() : '',
+    backgroundOpacity:
+      typeof raw.backgroundOpacity === 'number' && Number.isFinite(raw.backgroundOpacity)
+        ? Math.max(0.1, Math.min(1, raw.backgroundOpacity))
+        : base.backgroundOpacity,
+    width:
+      typeof raw.width === 'number' && Number.isFinite(raw.width) && raw.width >= 300
+        ? Math.round(raw.width)
+        : base.width,
+    height:
+      typeof raw.height === 'number' && Number.isFinite(raw.height) && raw.height >= 240
+        ? Math.round(raw.height)
+        : base.height,
+    showGrid: typeof raw.showGrid === 'boolean' ? raw.showGrid : base.showGrid,
+    showZones: typeof raw.showZones === 'boolean' ? raw.showZones : base.showZones,
+    pins: Array.isArray(raw.pins) ? raw.pins : [],
+    strokes: Array.isArray(raw.strokes) ? raw.strokes : [],
+    labels: Array.isArray(raw.labels) ? raw.labels : [],
   };
 }
 
@@ -406,9 +454,25 @@ export function buildTemplateCampaign(options: InitCampaignOptions): CampaignSna
         h: 76,
         status: 'current',
         summary: `「${loc}」是本次冒险的起点。`,
-        rulesHint: '可在战役目录 map/zones.json 中继续扩展场景节点。',
+        rulesHint: '可在战役目录 map/zones.json 中继续扩展场景节点，或在 map/board.json 挂载底图与图钉。',
       },
     ],
+    mapBoard: createDefaultMapBoard(
+      [
+        {
+          id: 'zone-start',
+          name: loc,
+          x: 150,
+          y: 96,
+          w: 132,
+          h: 76,
+          status: 'current',
+          summary: '',
+          rulesHint: '',
+        },
+      ],
+      options.title.trim() || '新建跑团战役'
+    ),
     quests: [
       {
         id: 'quest-init-1',
@@ -831,6 +895,10 @@ export class ProjectStore {
     const rules =
       readJson<RuleClause[]>(path.join(this.projectDir, 'handouts', 'rules.json')) || [];
     const zones = readJson<MapZone[]>(path.join(this.projectDir, 'map', 'zones.json')) || [];
+    const rawMapBoard = readJson<Partial<MapBoardData>>(
+      path.join(this.projectDir, 'map', 'board.json')
+    );
+    const mapBoard = normalizeMapBoard(rawMapBoard, zones, meta.title);
     const assets = readJson<AssetItem[]>(path.join(this.projectDir, 'assets.json')) || [];
     const widgets = this.readWidgets();
 
@@ -943,6 +1011,7 @@ export class ProjectStore {
       tableMessages,
       rules,
       zones,
+      mapBoard,
       quests,
       assets,
       widgets,
@@ -1030,6 +1099,10 @@ export class ProjectStore {
 
     writeJson(path.join(this.projectDir, 'handouts', 'rules.json'), snapshot.rules);
     writeJson(path.join(this.projectDir, 'map', 'zones.json'), snapshot.zones);
+    writeJson(
+      path.join(this.projectDir, 'map', 'board.json'),
+      normalizeMapBoard(snapshot.mapBoard, snapshot.zones, snapshot.title)
+    );
     writeJson(path.join(this.projectDir, 'assets.json'), snapshot.assets);
     this.writeWidgets(snapshot.widgets);
 
@@ -1773,7 +1846,7 @@ export class ProjectStore {
         'lore/*.json',
         'quests/*.json',
         'handouts/rules.json',
-        'map/zones.json',
+        'map/zones.json + map/board.json',
         'widgets/*.html + *.meta.json',
         'assets.json',
       ],

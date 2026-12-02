@@ -465,6 +465,105 @@ describe('Audit Remediation · Versioned Checkpoints, Single-Campaign Directory 
     const selectRes = await handleEntityRoutes(selectReq, new URL(selectReq.url), ctx);
     expect(selectRes?.status).toBe(200);
     expect(store.load().activeWidgetId).toBe('w-second');
+
+    // Interactive Map Board APIs: background mount, pins/labels/strokes, kp_only projection & ACL!
+    const boardPatchRes = await handleEntityRoutes(
+      new Request('http://127.0.0.1:3490/api/map/board?role=human_pl', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backgroundUrl: '/assets/uploads/ink-map.png', showZones: false }),
+      }),
+      new URL('http://127.0.0.1:3490/api/map/board?role=human_pl'),
+      ctx
+    );
+    expect(boardPatchRes?.status).toBe(200);
+    expect(store.load().mapBoard?.backgroundUrl).toBe('/assets/uploads/ink-map.png');
+    expect(store.load().mapBoard?.showZones).toBe(false);
+
+    // KP plants a kp_only secret pin + PL plants a public pin
+    const kpPinRes = await handleEntityRoutes(
+      new Request('http://127.0.0.1:3490/api/map/pins?role=human_kp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          x: 420,
+          y: 310,
+          label: '暗道机关',
+          tags: ['秘密'],
+          visibility: 'kp_only',
+        }),
+      }),
+      new URL('http://127.0.0.1:3490/api/map/pins?role=human_kp'),
+      ctx
+    );
+    expect(kpPinRes?.status).toBe(200);
+    const kpPinJson = (await kpPinRes!.json()) as { pin: { id: string } };
+
+    const plPinRes = await handleEntityRoutes(
+      new Request('http://127.0.0.1:3490/api/map/pins?role=human_pl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          x: 200,
+          y: 180,
+          label: '旧铁环',
+          tags: ['线索'],
+          visibility: 'kp_only', // PL cannot escalate to kp_only -> coerced to 'all'
+        }),
+      }),
+      new URL('http://127.0.0.1:3490/api/map/pins?role=human_pl'),
+      ctx
+    );
+    expect(plPinRes?.status).toBe(200);
+    const plPinJson = (await plPinRes!.json()) as {
+      pin: { id: string; visibility: string };
+      campaign: typeof camp;
+    };
+    expect(plPinJson.pin.visibility).toBe('all');
+    // PL view MUST NOT see KP's kp_only pin!
+    expect(plPinJson.campaign.mapBoard?.pins.some((p) => p.id === kpPinJson.pin.id)).toBe(false);
+    expect(plPinJson.campaign.mapBoard?.pins.some((p) => p.id === plPinJson.pin.id)).toBe(true);
+
+    // PL attempting to delete KP's secret pin MUST be rejected with 403!
+    const plDelSecretRes = await handleEntityRoutes(
+      new Request(`http://127.0.0.1:3490/api/map/pins/${kpPinJson.pin.id}?role=human_pl`, {
+        method: 'DELETE',
+      }),
+      new URL(`http://127.0.0.1:3490/api/map/pins/${kpPinJson.pin.id}?role=human_pl`),
+      ctx
+    );
+    expect(plDelSecretRes?.status).toBe(403);
+
+    // Strokes + undo last
+    const strokeRes = await handleEntityRoutes(
+      new Request('http://127.0.0.1:3490/api/map/strokes?role=human_pl', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          points: [
+            { x: 100, y: 100 },
+            { x: 250, y: 220 },
+          ],
+          color: '#e25c5c',
+          dashed: true,
+          label: '潜入路线',
+        }),
+      }),
+      new URL('http://127.0.0.1:3490/api/map/strokes?role=human_pl'),
+      ctx
+    );
+    expect(strokeRes?.status).toBe(200);
+    expect(store.load().mapBoard?.strokes.length).toBe(1);
+
+    const undoStrokeRes = await handleEntityRoutes(
+      new Request('http://127.0.0.1:3490/api/map/strokes/last?role=human_pl', {
+        method: 'DELETE',
+      }),
+      new URL('http://127.0.0.1:3490/api/map/strokes/last?role=human_pl'),
+      ctx
+    );
+    expect(undoStrokeRes?.status).toBe(200);
+    expect(store.load().mapBoard?.strokes.length).toBe(0);
   });
 
   test('Server-side role visibility projection & Exporter redaction isolate secrets for PL & Spectator', () => {

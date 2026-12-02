@@ -30,7 +30,7 @@ import {
   deriveTableViewState,
   dismissMentionPopover,
 } from '../tableViewModel';
-import { createCanvasViewModel } from '../canvasViewModel';
+import { createCanvasViewModel, deriveCanvasViewState } from '../canvasViewModel';
 import { createWorkspaceViewModel } from '../workspaceViewModel';
 import { createManagementViewModel } from '../managementViewModel';
 import {
@@ -401,6 +401,150 @@ function createMockRepo(
     },
     moveZone: async (zoneId: string) => {
       record('moveZone', zoneId);
+      return { campaign: baseCampaign };
+    },
+    updateMapBoard: async (patch: Parameters<CampaignRepository['updateMapBoard']>[0]) => {
+      record('updateMapBoard', patch);
+      return {
+        campaign: {
+          ...baseCampaign,
+          mapBoard: {
+            width: 1200,
+            height: 780,
+            pins: [],
+            strokes: [],
+            labels: [],
+            ...(baseCampaign.mapBoard || {}),
+            ...patch,
+          },
+        },
+      };
+    },
+    uploadMapBackground: async (file: File) => {
+      record('uploadMapBackground', file.name);
+      return { backgroundUrl: '/assets/uploads/mock-bg.png', campaign: baseCampaign };
+    },
+    createMapPin: async (payload: Parameters<CampaignRepository['createMapPin']>[0]) => {
+      record('createMapPin', payload);
+      const pin = {
+        id: 'pin-mock-1',
+        x: payload.x,
+        y: payload.y,
+        label: payload.label,
+        note: payload.note || '',
+        tags: payload.tags || [],
+        color: payload.color || '#dfa12b',
+        icon: payload.icon || ('pin' as const),
+        authorId: 'pl-human',
+        authorName: '我',
+        authorRole: 'pl' as const,
+        visibility: payload.visibility || ('all' as const),
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      };
+      return { pin, campaign: baseCampaign };
+    },
+    updateMapPin: async (pinId: string, patch: Parameters<CampaignRepository['updateMapPin']>[1]) => {
+      record('updateMapPin', pinId, patch);
+      return {
+        pin: {
+          id: pinId,
+          x: patch.x ?? 100,
+          y: patch.y ?? 100,
+          label: patch.label ?? '图钉',
+          tags: patch.tags ?? [],
+          color: patch.color ?? '#dfa12b',
+          authorId: 'pl-human',
+          authorName: '我',
+          authorRole: 'pl' as const,
+          visibility: 'all' as const,
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+        },
+        campaign: baseCampaign,
+      };
+    },
+    deleteMapPin: async (pinId: string) => {
+      record('deleteMapPin', pinId);
+      return { campaign: baseCampaign };
+    },
+    createMapLabel: async (payload: Parameters<CampaignRepository['createMapLabel']>[0]) => {
+      record('createMapLabel', payload);
+      const label = {
+        id: 'lbl-mock-1',
+        x: payload.x,
+        y: payload.y,
+        text: payload.text,
+        color: payload.color || '#dfa12b',
+        fontSize: payload.fontSize || 14,
+        badge: payload.badge !== false,
+        authorId: 'pl-human',
+        authorName: '我',
+        visibility: payload.visibility || ('all' as const),
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+      return { label, campaign: baseCampaign };
+    },
+    updateMapLabel: async (labelId: string, patch: Parameters<CampaignRepository['updateMapLabel']>[1]) => {
+      record('updateMapLabel', labelId, patch);
+      return {
+        label: {
+          id: labelId,
+          x: patch.x ?? 100,
+          y: patch.y ?? 100,
+          text: patch.text ?? '标签',
+          color: patch.color ?? '#dfa12b',
+          authorId: 'pl-human',
+          authorName: '我',
+          visibility: 'all' as const,
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+        campaign: baseCampaign,
+      };
+    },
+    deleteMapLabel: async (labelId: string) => {
+      record('deleteMapLabel', labelId);
+      return { campaign: baseCampaign };
+    },
+    createMapStroke: async (payload: Parameters<CampaignRepository['createMapStroke']>[0]) => {
+      record('createMapStroke', payload);
+      const stroke = {
+        id: 'stk-mock-1',
+        points: payload.points,
+        color: payload.color || '#e25c5c',
+        width: payload.width || 3,
+        authorId: 'pl-human',
+        authorName: '我',
+        visibility: payload.visibility || ('all' as const),
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+      return { stroke, campaign: baseCampaign };
+    },
+    deleteMapStroke: async (strokeId: string) => {
+      record('deleteMapStroke', strokeId);
+      return { campaign: baseCampaign };
+    },
+    createMapZone: async (payload: Parameters<CampaignRepository['createMapZone']>[0]) => {
+      record('createMapZone', payload);
+      const zone = {
+        id: 'zone-mock-new',
+        name: payload.name || '新区域',
+        x: payload.x ?? 50,
+        y: payload.y ?? 50,
+        w: payload.w ?? 140,
+        h: payload.h ?? 80,
+        status: payload.status || ('explored' as const),
+        summary: payload.summary || '',
+        rulesHint: payload.rulesHint || '',
+      };
+      return { zone, campaign: baseCampaign };
+    },
+    updateMapZone: async (zoneId: string, patch: Parameters<CampaignRepository['updateMapZone']>[1]) => {
+      record('updateMapZone', zoneId, patch);
+      return { zone: { ...baseCampaign.zones[0], ...patch, id: zoneId }, campaign: baseCampaign };
+    },
+    deleteMapZone: async (zoneId: string) => {
+      record('deleteMapZone', zoneId);
       return { campaign: baseCampaign };
     },
     toggleQuestObjective: async (questId: string, objectiveId: string) => {
@@ -1905,5 +2049,63 @@ describe('Audit Remediation MVVM Persistence & Role Sync', () => {
 
     await tableVM.adjudicateRolls('main', ['kp-c1', 'kp-c2'], 'batch-42');
     expect(calls.adjudicateRolls?.length).toBe(1);
+  });
+
+  it('derives mapBoard defaults/tags and routes interactive map actions cleanly through canvasVM', async () => {
+    const campaign = makeCampaign({
+      mapBoard: {
+        title: '苍冥舆图',
+        backgroundUrl: '/assets/uploads/ink_map.png',
+        backgroundOpacity: 0.85,
+        width: 1400,
+        height: 900,
+        showGrid: true,
+        showZones: true,
+        pins: [
+          {
+            id: 'pin-1',
+            x: 320,
+            y: 410,
+            label: '旧铁环',
+            note: '锈迹斑斑',
+            tags: ['机关', '线索'],
+            color: '#dfa12b',
+            icon: 'pin',
+            authorId: 'pl-human',
+            authorName: '我',
+            authorRole: 'pl',
+            visibility: 'all',
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          },
+        ],
+        strokes: [],
+        labels: [],
+      },
+    });
+    const store = createAppModelStore({ campaign });
+    const { repo, calls } = createMockRepo(campaign);
+    const tableVM = createTableViewModel(store, repo);
+    const canvasVM = createCanvasViewModel(store, repo, tableVM);
+
+    const view = deriveCanvasViewState(store.getState());
+    expect(view.mapBoard.backgroundUrl).toBe('/assets/uploads/ink_map.png');
+    expect(view.allMapTags).toEqual(['机关', '线索']);
+
+    await canvasVM.updateMapBoard({ backgroundUrl: '/assets/uploads/new_ink.png' });
+    expect(calls.updateMapBoard?.length).toBe(1);
+
+    const createdPin = await canvasVM.createMapPin({
+      x: 500,
+      y: 260,
+      label: '火熔岩口',
+      tags: ['高危'],
+    });
+    expect(createdPin.id).toBe('pin-mock-1');
+    expect(calls.createMapPin?.length).toBe(1);
+
+    await canvasVM.discussMapPin(view.mapBoard.pins[0]);
+    expect(calls.sendTableMessage?.length).toBe(1);
+    expect(String((calls.sendTableMessage[0][0] as { text: string }).text)).toContain('旧铁环');
   });
 });

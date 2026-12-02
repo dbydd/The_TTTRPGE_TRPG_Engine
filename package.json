@@ -12,7 +12,7 @@
     "dev": "bun --cwd apps/server dev & bun --cwd apps/web dev",
     "init-project": "bun apps/server/src/index.ts init",
     "build": "bun --cwd apps/web build",
-    "build:cli": "bun --cwd apps/web build && mkdir -p dist && bun build --compile apps/server/src/index.ts --outfile dist/tttrpge",
+    "build:cli": "bun --cwd apps/web build && bun scripts/build-cli.ts",
     "install:cli": "bash scripts/install-cli.sh",
     "test": "bun test apps/server apps/web",
     "typecheck": "bun --cwd packages/pi-hindsight-s1enhanced typecheck && bun --cwd apps/server typecheck && bun --cwd apps/web build"

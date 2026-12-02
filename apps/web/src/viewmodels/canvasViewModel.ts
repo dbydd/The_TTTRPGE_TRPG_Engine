@@ -4,6 +4,10 @@ import type { CampaignRepository } from '../models/campaignRepository';
 import type { TableViewModel } from './tableViewModel';
 import type {
   CanvasTabId,
+  MapBoardData,
+  MapPin,
+  MapPinIcon,
+  MapTextLabel,
   MapZone,
   PuppetCard,
   QuestCard,
@@ -19,6 +23,8 @@ export interface WidgetEventPayload {
 
 export interface CanvasViewState {
   selectedZone: MapZone | undefined;
+  mapBoard: MapBoardData;
+  allMapTags: string[];
   activeWidget: SandboxWidgetSpec | undefined;
   pcPuppets: PuppetCard[];
   visibleQuests: QuestCard[];
@@ -33,6 +39,30 @@ export function deriveCanvasViewState(
   const quests = state.campaign?.quests ?? [];
 
   const selectedZone = zones.find((z) => z.id === state.selectedZoneId) ?? zones[0];
+  const fallbackWidth = Math.max(1200, ...zones.map((z) => z.x + z.w + 80));
+  const fallbackHeight = Math.max(780, ...zones.map((z) => z.y + z.h + 80));
+  const rawBoard = state.campaign?.mapBoard;
+  const mapBoard: MapBoardData = {
+    title: rawBoard?.title || (state.campaign?.title ? `${state.campaign.title} · 交互舆图` : '交互探索地图'),
+    backgroundUrl: rawBoard?.backgroundUrl || '',
+    backgroundOpacity: rawBoard?.backgroundOpacity ?? 0.92,
+    width: rawBoard?.width || fallbackWidth,
+    height: rawBoard?.height || fallbackHeight,
+    showGrid: rawBoard?.showGrid ?? true,
+    showZones: rawBoard?.showZones ?? true,
+    pins: rawBoard?.pins ?? [],
+    strokes: rawBoard?.strokes ?? [],
+    labels: rawBoard?.labels ?? [],
+  };
+
+  const tagSet = new Set<string>();
+  for (const p of mapBoard.pins) {
+    for (const t of p.tags || []) {
+      if (t.trim()) tagSet.add(t.trim());
+    }
+  }
+  const allMapTags = [...tagSet];
+
   const activeWidget =
     widgets.find((w) => w.id === state.campaign?.activeWidgetId) ?? widgets[0];
   const pcPuppets = puppets.filter((p) => p.roleType === 'pc');
@@ -46,6 +76,8 @@ export function deriveCanvasViewState(
 
   return {
     selectedZone,
+    mapBoard,
+    allMapTags,
     activeWidget,
     pcPuppets,
     visibleQuests,
@@ -59,6 +91,60 @@ export interface CanvasViewModel {
   toggleQuestObjective: (questId: string, objectiveId: string) => Promise<void>;
   selectZone: (zoneId: string) => void;
   moveOrInspectZone: (zone: MapZone) => Promise<void>;
+  updateMapBoard: (
+    patch: Partial<
+      Pick<
+        MapBoardData,
+        'title' | 'backgroundUrl' | 'backgroundOpacity' | 'width' | 'height' | 'showGrid' | 'showZones'
+      >
+    >
+  ) => Promise<void>;
+  uploadMapBackground: (file: File) => Promise<void>;
+  createMapPin: (payload: {
+    x: number;
+    y: number;
+    label: string;
+    note?: string;
+    tags?: string[];
+    color?: string;
+    icon?: MapPinIcon;
+    visibility?: 'all' | 'kp_only';
+    linkedZoneId?: string;
+  }) => Promise<MapPin>;
+  updateMapPin: (
+    pinId: string,
+    patch: Partial<
+      Pick<MapPin, 'x' | 'y' | 'label' | 'note' | 'tags' | 'color' | 'icon' | 'visibility' | 'linkedZoneId'>
+    >
+  ) => Promise<void>;
+  deleteMapPin: (pinId: string) => Promise<void>;
+  discussMapPin: (pin: MapPin) => Promise<void>;
+  createMapLabel: (payload: {
+    x: number;
+    y: number;
+    text: string;
+    color?: string;
+    fontSize?: number;
+    badge?: boolean;
+    visibility?: 'all' | 'kp_only';
+  }) => Promise<MapTextLabel>;
+  updateMapLabel: (
+    labelId: string,
+    patch: Partial<Pick<MapTextLabel, 'x' | 'y' | 'text' | 'color' | 'fontSize' | 'badge' | 'visibility'>>
+  ) => Promise<void>;
+  deleteMapLabel: (labelId: string) => Promise<void>;
+  createMapStroke: (payload: {
+    points: Array<{ x: number; y: number }>;
+    color?: string;
+    width?: number;
+    dashed?: boolean;
+    label?: string;
+    visibility?: 'all' | 'kp_only';
+  }) => Promise<void>;
+  deleteMapStroke: (strokeIdOrSpecial: string) => Promise<void>;
+  createMapZone: (payload: Partial<MapZone>) => Promise<MapZone>;
+  updateMapZone: (zoneId: string, patch: Partial<MapZone>) => Promise<void>;
+  deleteMapZone: (zoneId: string) => Promise<void>;
   selectWidget: (widgetId: string) => Promise<void>;
   cycleWidget: () => Promise<void>;
   requestKpWidget: (requirement: string) => Promise<void>;
@@ -108,6 +194,84 @@ export function createCanvasViewModel(
     );
   };
 
+  const updateMapBoard: CanvasViewModel['updateMapBoard'] = async (patch) => {
+    const res = await repo.updateMapBoard(patch);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const uploadMapBackground: CanvasViewModel['uploadMapBackground'] = async (file) => {
+    const res = await repo.uploadMapBackground(file);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const createMapPin: CanvasViewModel['createMapPin'] = async (payload) => {
+    const res = await repo.createMapPin(payload);
+    store.setState({ campaign: res.campaign });
+    return res.pin;
+  };
+
+  const updateMapPin: CanvasViewModel['updateMapPin'] = async (pinId, patch) => {
+    const res = await repo.updateMapPin(pinId, patch);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteMapPin: CanvasViewModel['deleteMapPin'] = async (pinId) => {
+    const res = await repo.deleteMapPin(pinId);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const discussMapPin: CanvasViewModel['discussMapPin'] = async (pin) => {
+    const tagsPart = pin.tags.length > 0 ? ` [${pin.tags.map((t) => `#${t}`).join(' ')}]` : '';
+    const notePart = pin.note ? `：${pin.note}` : '';
+    store.setState({ activeChannelId: 'main', mobileTab: 'table' });
+    await tableVM.sendMessage(
+      `【地图图钉标注】「${pin.label}」(${pin.x}, ${pin.y})${tagsPart}${notePart} —— 大家怎么看这个点？`,
+      'main'
+    );
+  };
+
+  const createMapLabel: CanvasViewModel['createMapLabel'] = async (payload) => {
+    const res = await repo.createMapLabel(payload);
+    store.setState({ campaign: res.campaign });
+    return res.label;
+  };
+
+  const updateMapLabel: CanvasViewModel['updateMapLabel'] = async (labelId, patch) => {
+    const res = await repo.updateMapLabel(labelId, patch);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteMapLabel: CanvasViewModel['deleteMapLabel'] = async (labelId) => {
+    const res = await repo.deleteMapLabel(labelId);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const createMapStroke: CanvasViewModel['createMapStroke'] = async (payload) => {
+    const res = await repo.createMapStroke(payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteMapStroke: CanvasViewModel['deleteMapStroke'] = async (strokeIdOrSpecial) => {
+    const res = await repo.deleteMapStroke(strokeIdOrSpecial);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const createMapZone: CanvasViewModel['createMapZone'] = async (payload) => {
+    const res = await repo.createMapZone(payload);
+    store.setState({ campaign: res.campaign, selectedZoneId: res.zone.id });
+    return res.zone;
+  };
+
+  const updateMapZone: CanvasViewModel['updateMapZone'] = async (zoneId, patch) => {
+    const res = await repo.updateMapZone(zoneId, patch);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteMapZone: CanvasViewModel['deleteMapZone'] = async (zoneId) => {
+    const res = await repo.deleteMapZone(zoneId);
+    store.setState({ campaign: res.campaign });
+  };
+
   const selectWidget = async (widgetId: string): Promise<void> => {
     store.setState((prev) =>
       prev.campaign
@@ -153,6 +317,20 @@ export function createCanvasViewModel(
     toggleQuestObjective,
     selectZone,
     moveOrInspectZone,
+    updateMapBoard,
+    uploadMapBackground,
+    createMapPin,
+    updateMapPin,
+    deleteMapPin,
+    discussMapPin,
+    createMapLabel,
+    updateMapLabel,
+    deleteMapLabel,
+    createMapStroke,
+    deleteMapStroke,
+    createMapZone,
+    updateMapZone,
+    deleteMapZone,
     selectWidget,
     cycleWidget,
     requestKpWidget,

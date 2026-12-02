@@ -11,6 +11,12 @@ import type {
   DiceDifficulty,
   DiceRulesetId,
   ExportFormat,
+  MapBoardData,
+  MapPin,
+  MapPinIcon,
+  MapStroke,
+  MapTextLabel,
+  MapZone,
   ModelCatalogResponse,
   ModelRoutingConfig,
   PuppetControlMode,
@@ -391,6 +397,138 @@ export const trpgApi = {
     apiJson<{ campaign: CampaignSnapshot }>('/api/zones/move', {
       method: 'POST',
       body: JSON.stringify({ zoneId }),
+    }),
+
+  updateMapBoard: (
+    patch: Partial<
+      Pick<
+        MapBoardData,
+        'title' | 'backgroundUrl' | 'backgroundOpacity' | 'width' | 'height' | 'showGrid' | 'showZones'
+      >
+    >
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/map/board', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  uploadMapBackground: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/map/background', {
+      method: 'POST',
+      headers: {
+        'X-TTTRPGE-Role': activeViewerRole,
+      },
+      body: fd,
+    });
+    if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+    return res.json() as Promise<{ backgroundUrl: string; campaign: CampaignSnapshot }>;
+  },
+
+  createMapPin: (payload: {
+    x: number;
+    y: number;
+    label: string;
+    note?: string;
+    tags?: string[];
+    color?: string;
+    icon?: MapPinIcon;
+    visibility?: 'all' | 'kp_only';
+    linkedZoneId?: string;
+  }) =>
+    apiJson<{ pin: MapPin; campaign: CampaignSnapshot }>('/api/map/pins', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMapPin: (
+    pinId: string,
+    patch: Partial<
+      Pick<MapPin, 'x' | 'y' | 'label' | 'note' | 'tags' | 'color' | 'icon' | 'visibility' | 'linkedZoneId'>
+    >
+  ) =>
+    apiJson<{ pin: MapPin; campaign: CampaignSnapshot }>(
+      `/api/map/pins/${encodeURIComponent(pinId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteMapPin: (pinId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/map/pins/${encodeURIComponent(pinId)}`, {
+      method: 'DELETE',
+    }),
+
+  createMapLabel: (payload: {
+    x: number;
+    y: number;
+    text: string;
+    color?: string;
+    fontSize?: number;
+    badge?: boolean;
+    visibility?: 'all' | 'kp_only';
+  }) =>
+    apiJson<{ label: MapTextLabel; campaign: CampaignSnapshot }>('/api/map/labels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMapLabel: (
+    labelId: string,
+    patch: Partial<Pick<MapTextLabel, 'x' | 'y' | 'text' | 'color' | 'fontSize' | 'badge' | 'visibility'>>
+  ) =>
+    apiJson<{ label: MapTextLabel; campaign: CampaignSnapshot }>(
+      `/api/map/labels/${encodeURIComponent(labelId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteMapLabel: (labelId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/map/labels/${encodeURIComponent(labelId)}`, {
+      method: 'DELETE',
+    }),
+
+  createMapStroke: (payload: {
+    points: Array<{ x: number; y: number }>;
+    color?: string;
+    width?: number;
+    dashed?: boolean;
+    label?: string;
+    visibility?: 'all' | 'kp_only';
+  }) =>
+    apiJson<{ stroke: MapStroke; campaign: CampaignSnapshot }>('/api/map/strokes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMapStroke: (strokeIdOrSpecial: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(
+      `/api/map/strokes/${encodeURIComponent(strokeIdOrSpecial)}`,
+      { method: 'DELETE' }
+    ),
+
+  createMapZone: (payload: Partial<MapZone>) =>
+    apiJson<{ zone: MapZone; campaign: CampaignSnapshot }>('/api/map/zones', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMapZone: (zoneId: string, patch: Partial<MapZone>) =>
+    apiJson<{ zone: MapZone; campaign: CampaignSnapshot }>(
+      `/api/map/zones/${encodeURIComponent(zoneId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteMapZone: (zoneId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/map/zones/${encodeURIComponent(zoneId)}`, {
+      method: 'DELETE',
     }),
 
   toggleQuestObjective: (questId: string, objectiveId: string) =>

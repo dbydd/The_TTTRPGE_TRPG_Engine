@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckSquare, RefreshCw, Send, Shirt, Sparkles, Square, X } from 'lucide-react';
 import {
   deriveCanvasViewState,
@@ -6,6 +6,7 @@ import {
   useCanvasViewModel,
   useWorkspaceViewModel,
 } from '../viewmodels';
+import { InteractiveMapBoard } from './InteractiveMapBoard';
 
 export const CanvasPane: React.FC = () => {
   const canvasVM = useCanvasViewModel();
@@ -78,20 +79,11 @@ export const CanvasPane: React.FC = () => {
     pushHostStateToIframe();
   }, [pushHostStateToIframe, activeWidgetId]);
 
-  const mapViewBox = useMemo(() => {
-    const zs = state.campaign?.zones || [];
-    if (zs.length === 0) return '0 0 432 268';
-    const minX = Math.min(0, ...zs.map((z) => z.x - 16));
-    const minY = Math.min(0, ...zs.map((z) => z.y - 16));
-    const maxX = Math.max(432, ...zs.map((z) => z.x + z.w + 16));
-    const maxY = Math.max(268, ...zs.map((z) => z.y + z.h + 16));
-    return `${minX} ${minY} ${maxX - minX} ${maxY - minY}`;
-  }, [state.campaign?.zones]);
-
   if (!state.campaign) return null;
 
   const { campaign, canvasTab: activeTab, isBusy } = state;
-  const { selectedZone, activeWidget, pcPuppets, visibleQuests } = deriveCanvasViewState(state);
+  const { selectedZone, mapBoard, allMapTags, activeWidget, pcPuppets, visibleQuests } =
+    deriveCanvasViewState(state);
   const effectiveSelectedRuleId =
     selectedRuleId && campaign.rules.some((r) => r.id === selectedRuleId)
       ? selectedRuleId
@@ -316,117 +308,16 @@ export const CanvasPane: React.FC = () => {
             </div>
           )}
 
-          {activeTab === 'map' && !selectedZone && (
-            <p className="rule-sheet-sub">
-              当前团本尚未配置探索区域节点，可编辑 map/zones.json 或让 KP 写入地图坐标。
-            </p>
-          )}
-
-          {activeTab === 'map' && selectedZone && (
-            <div className="stage-map-wrap">
-              <svg
-                className="stage-map-svg"
-                viewBox={mapViewBox}
-                role="img"
-                aria-label="区域探索平面图"
-              >
-                {campaign.zones.slice(1).map((z, idx) => {
-                  const prev = campaign.zones[idx];
-                  const x1 = prev.x + prev.w / 2;
-                  const y1 = prev.y + prev.h / 2;
-                  const x2 = z.x + z.w / 2;
-                  const y2 = z.y + z.h / 2;
-                  return (
-                    <line
-                      key={`link-${prev.id}-${z.id}`}
-                      x1={x1}
-                      y1={y1}
-                      x2={x2}
-                      y2={y2}
-                      stroke="rgba(218, 232, 224, 0.2)"
-                      strokeWidth="1.5"
-                      strokeDasharray="4 4"
-                    />
-                  );
-                })}
-
-                {campaign.zones.map((z) => {
-                  const isSelected = z.id === selectedZone.id;
-                  const fill =
-                    z.status === 'current'
-                      ? 'rgba(223, 161, 43, 0.16)'
-                      : z.status === 'hazard'
-                        ? 'rgba(226, 92, 92, 0.16)'
-                        : z.status === 'explored'
-                          ? 'rgba(68, 181, 173, 0.12)'
-                          : 'rgba(25, 36, 32, 0.72)';
-                  const stroke = isSelected
-                    ? '#edf3ef'
-                    : z.status === 'current'
-                      ? '#dfa12b'
-                      : z.status === 'hazard'
-                        ? '#e25c5c'
-                        : 'rgba(218, 232, 224, 0.24)';
-
-                  return (
-                    <g
-                      key={z.id}
-                      onClick={() => canvasVM.selectZone(z.id)}
-                      style={{ cursor: 'pointer' }}
-                    >
-                      <rect
-                        x={z.x}
-                        y={z.y}
-                        width={z.w}
-                        height={z.h}
-                        rx={4}
-                        fill={fill}
-                        stroke={stroke}
-                        strokeWidth={isSelected ? 2 : 1.2}
-                      />
-                      <text x={z.x + 10} y={z.y + 24} fill="#edf3ef" fontSize="13" fontWeight="600">
-                        {z.name.replace('（当前位置）', '')}
-                      </text>
-                      <text
-                        x={z.x + 10}
-                        y={z.y + 44}
-                        fill={
-                          z.status === 'current'
-                            ? '#dfa12b'
-                            : z.status === 'hazard'
-                              ? '#e25c5c'
-                              : '#91a69d'
-                        }
-                        fontSize="13"
-                      >
-                        {z.status === 'current'
-                          ? '小队在此'
-                          : z.status === 'hazard'
-                            ? '高危异常'
-                            : z.status === 'explored'
-                              ? '已探明'
-                              : '迷雾未探'}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-
-              <div className="map-zone-detail">
-                <h3 className="map-zone-title">{selectedZone.name}</h3>
-                <p className="map-zone-desc">{selectedZone.summary}</p>
-                <p className="rule-sheet-sub">{selectedZone.rulesHint}</p>
-                <div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => void canvasVM.moveOrInspectZone(selectedZone)}
-                  >
-                    通过地图向桌边提议前往 / 侦查此处
-                  </button>
-                </div>
-              </div>
-            </div>
+          {activeTab === 'map' && (
+            <InteractiveMapBoard
+              board={mapBoard}
+              zones={campaign.zones}
+              assets={campaign.assets}
+              allTags={allMapTags}
+              selectedZone={selectedZone}
+              userRole={state.userRole}
+              canvasVM={canvasVM}
+            />
           )}
 
           {activeTab === 'status' && (
