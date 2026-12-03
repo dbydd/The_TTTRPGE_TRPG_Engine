@@ -1,6 +1,17 @@
 import { createAppModelStore, type AppModelState } from '../models/appStore';
 import { httpCampaignRepository } from '../models/campaignRepository';
 import { shallowEqual, useStoreSelector } from '../mvvm/observableStore';
+import { getApiViewerRole } from '../api/client';
+import {
+  createHttpAppearanceRepository,
+  createLayeredAppearanceRepository,
+  localAppearanceRepository,
+} from '../models/appearanceRepository';
+import {
+  createAppearanceViewModel,
+  type AppearanceState,
+  type AppearanceViewModel,
+} from './appearanceViewModel';
 import {
   createAgentWorkbenchViewModel,
   type AgentWorkbenchState,
@@ -55,6 +66,27 @@ export function useAgentWorkbenchSelector<TSelected>(
   isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
 ): TSelected {
   return useStoreSelector(agentWorkbenchVM.store, selector, isEqual);
+}
+
+export const appearanceRepo = createLayeredAppearanceRepository(
+  localAppearanceRepository,
+  createHttpAppearanceRepository(undefined, getApiViewerRole)
+);
+export const appearanceVM: AppearanceViewModel = createAppearanceViewModel({
+  repo: appearanceRepo,
+  appStore,
+  setMobileTab: workspaceVM.setMobileTab,
+});
+
+export function useAppearanceSelector<TSelected>(
+  selector: (state: AppearanceState) => TSelected,
+  isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
+): TSelected {
+  return useStoreSelector(appearanceVM.store, selector, isEqual);
+}
+
+export function useAppearanceViewModel(): AppearanceViewModel {
+  return appearanceVM;
 }
 
 export function useWorkspaceViewModel(): WorkspaceViewModel {
@@ -145,3 +177,13 @@ export {
   type AgentWorkbenchState,
   type AgentWorkbenchViewModel,
 } from './agentWorkbenchViewModel';
+export {
+  MOBILE_TAB_ORDER,
+  PORTRAIT_LAYOUT_QUERY,
+  createAppearanceViewModel,
+  resolveEffectiveMotion,
+  type AppearanceState,
+  type AppearanceViewModel,
+  type LayoutMode,
+  type ViewportProbe,
+} from './appearanceViewModel';

@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/workbench.css';
+import './styles/liquid-glass.css';
 import App from './App';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

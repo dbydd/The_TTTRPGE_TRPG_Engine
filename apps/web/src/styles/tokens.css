@@ -1,32 +1,63 @@
 :root {
-  /* Nocturnal Municipal Zoo Signage & Field Desk Palette */
-  --bg-canvas: #0c1210;
-  --bg-panel: #121a17;
-  --bg-surface: #192420;
-  --bg-elevated: #202e29;
-  --bg-input: #0d1512;
+  color-scheme: dark;
 
-  --border-subtle: rgba(218, 232, 224, 0.11);
-  --border-strong: rgba(218, 232, 224, 0.22);
+  /* ------------------------------------------------------------------------
+     Liquid Glass Palette
+     Deep night-water base, translucent glass layers, signage-ochre accent.
+     Legacy token names are preserved (and re-mapped to translucent values)
+     so the existing 7k-line workbench stylesheet inherits the glass look.
+     ------------------------------------------------------------------------ */
+  --bg-void: #05080b;
+  --bg-canvas: #070b0e;
+  --bg-panel: rgba(16, 22, 27, 0.72);
+  --bg-surface: rgba(255, 255, 255, 0.055);
+  --bg-elevated: rgba(255, 255, 255, 0.095);
+  --bg-input: rgba(4, 8, 11, 0.38);
 
-  --text-primary: #edf3ef;
-  --text-secondary: #c0cfc8;
-  --text-muted: #91a69d;
+  --border-subtle: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.17);
+
+  --text-primary: #f1f6f4;
+  --text-secondary: #c6d3ce;
+  --text-muted: #93a6a0;
 
   /* Single primary signage ochre accent + semantic bridge/hazard tones */
-  --accent: #dfa12b;
-  --accent-hover: #ebb03e;
+  --accent: #f0b13c;
+  --accent-hover: #ffc35a;
   --accent-ink: #0c1210;
-  --accent-soft: rgba(223, 161, 43, 0.14);
+  --accent-soft: rgba(240, 177, 60, 0.16);
+  --accent-glow: rgba(240, 177, 60, 0.45);
 
-  --bridge: #44b5ad;
-  --bridge-soft: rgba(68, 181, 173, 0.14);
+  --bridge: #4fd1c5;
+  --bridge-soft: rgba(79, 209, 197, 0.15);
 
-  --hazard: #e25c5c;
-  --hazard-soft: rgba(226, 92, 92, 0.14);
+  --hazard: #f26b6b;
+  --hazard-soft: rgba(242, 107, 107, 0.15);
 
-  --safe: #57bc85;
-  --safe-soft: rgba(87, 188, 133, 0.14);
+  --safe: #5fd394;
+  --safe-soft: rgba(95, 211, 148, 0.15);
+
+  /* ---------------------------- Glass material ---------------------------- */
+  --glass-fill: rgba(20, 28, 34, 0.46);
+  --glass-fill-strong: rgba(16, 22, 28, 0.7);
+  --glass-fill-raised: rgba(255, 255, 255, 0.07);
+  --glass-fill-modal: rgba(14, 20, 25, 0.9);
+  --glass-tint: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.11) 0%,
+    rgba(255, 255, 255, 0.025) 38%,
+    rgba(255, 255, 255, 0) 60%,
+    rgba(255, 255, 255, 0.04) 100%
+  );
+  --glass-border: rgba(255, 255, 255, 0.13);
+  --glass-border-bright: rgba(255, 255, 255, 0.28);
+  --glass-blur: 26px;
+  --glass-saturate: 175%;
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  --glass-inner: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(255, 255, 255, 0.03),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.025);
+  --glass-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 12px 40px -14px rgba(0, 0, 0, 0.6);
+  --glass-shadow-lg: 0 2px 6px rgba(0, 0, 0, 0.3), 0 30px 80px -20px rgba(0, 0, 0, 0.75);
 
   /* Strict 2-family typography */
   --font-serif: 'Newsreader', 'Noto Serif SC', 'Songti SC', Georgia, serif;
@@ -39,15 +70,50 @@
 
   /* Motion */
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-liquid: cubic-bezier(0.68, -0.25, 0.27, 1.35);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
   --t-fast: 160ms;
-  --t-med: 220ms;
+  --t-med: 260ms;
+  --t-slow: 520ms;
 
   /* Radii & layout geometry */
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --topbar-h: 52px;
-  --mobile-topbar-h: 48px;
-  --mobile-bottombar-h: 60px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 24px;
+  --radius-pill: 999px;
+  --shell-gap: 12px;
+  --topbar-h: 54px;
+  --mobile-topbar-h: 52px;
+  --mobile-bottombar-h: 64px;
+}
+
+/* Glass intensity variants (driven by appearanceVM -> <html data-glass>) */
+:root[data-glass='clear'] {
+  --glass-fill: rgba(20, 28, 34, 0.26);
+  --glass-fill-strong: rgba(16, 22, 28, 0.52);
+  --bg-panel: rgba(16, 22, 27, 0.56);
+  --glass-fill-modal: rgba(14, 20, 25, 0.82);
+  --glass-blur: 18px;
+  --glass-saturate: 190%;
+}
+
+:root[data-glass='frosted'] {
+  --glass-fill: rgba(22, 30, 36, 0.62);
+  --glass-fill-strong: rgba(18, 24, 30, 0.82);
+  --bg-panel: rgba(16, 22, 27, 0.84);
+  --glass-fill-modal: rgba(14, 20, 25, 0.95);
+  --glass-blur: 44px;
+  --glass-saturate: 150%;
+}
+
+:root[data-glass='solid'] {
+  --glass-fill: #111a1f;
+  --glass-fill-strong: #0e161a;
+  --bg-panel: #121b20;
+  --glass-fill-modal: #10181d;
+  --glass-filter: none;
 }
 
 *,
@@ -63,12 +129,13 @@ body,
   padding: 0;
   height: 100%;
   width: 100%;
-  background-color: var(--bg-canvas);
+  background-color: var(--bg-void);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: var(--text-body);
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
   overflow: hidden;
 }
 
@@ -85,33 +152,61 @@ button {
   cursor: pointer;
 }
 
+::selection {
+  background: rgba(240, 177, 60, 0.32);
+  color: #fff;
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle custom scrollbars */
+/* Subtle glassy scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(218, 232, 224, 0.16);
-  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(218, 232, 224, 0.28);
+  background: rgba(255, 255, 255, 0.26);
+  background-clip: padding-box;
+}
+
+/* Registered custom properties so the liquid indicators can be transitioned. */
+@property --lg-tab-index {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  :root:not([data-motion='full']) *,
+  :root:not([data-motion='full']) *::before,
+  :root:not([data-motion='full']) *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+:root[data-motion='reduced'] *,
+:root[data-motion='reduced'] *::before,
+:root[data-motion='reduced'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
