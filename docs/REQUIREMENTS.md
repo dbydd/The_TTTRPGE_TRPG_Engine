@@ -4,7 +4,7 @@
 > **创建日期**：2026-12-01  
 > **核心定位**：玩家（Agent）与角色（人偶）彻底解耦的双层 AI 跑团引擎（优先 Web 端，原生提供桌面端与手机竖屏两套独立布局）  
 > **关键参考**：
-> - 人偶区与世界书机制对标：[SillyTavern](file:///Users/dbydd/manual_install_pkgs/SillyTavern)
+> - 人偶区与世界书机制对标：SillyTavern（Character Card V2 / World Info）
 > - 玩家区与 KP Agent 底座：`@earendil-works/pi-durable` 及直接嵌入完整 Pi 实例（复用 Pi 插件与 Skills/MCP 生态）
 
 ---
@@ -164,7 +164,7 @@ sequenceDiagram
 ### 3.1 角色人偶卡（Puppet Card）
 
 #### 3.1.1 SillyTavern 资产兼容（必须支持）
-参考 [char-data.js](file:///Users/dbydd/manual_install_pkgs/SillyTavern/public/scripts/char-data.js) 与 [character-card-parser.js](file:///Users/dbydd/manual_install_pkgs/SillyTavern/src/character-card-parser.js)：
+参考 SillyTavern 的 `char-data.js` 与 `character-card-parser.js`：
 - **导入/导出格式**：
   - PNG 图片嵌入元数据（同时兼容 V2 `chara` 与 V3 `ccv3` tEXt chunk，读取时 V3 优先）。
   - 纯 JSON（Character Card V2 / V3 规范）与 CharX 压缩包（基础元数据与资源提取）。
@@ -191,7 +191,7 @@ sequenceDiagram
 ### 3.2 世界书系统（World Info / Lorebook）
 
 #### 3.2.1 完整复刻酒馆世界书机制
-参考 [world-info.js](file:///Users/dbydd/manual_install_pkgs/SillyTavern/public/scripts/world-info.js)，完整支持酒馆世界书生态导入导出及触发引擎：
+参考 SillyTavern 的 `world-info.js`，完整支持酒馆世界书生态导入导出及触发引擎：
 - **匹配机制**：
   - 主关键词（`keys`）与次关键词（`secondary_keys`），支持普通子串、全词匹配（`match_whole_words`）、大小写敏感（`case_sensitive`）及正则表达式（`/pattern/flags`）。
   - 次关键词逻辑组合：`AND_ANY`、`NOT_ALL`、`NOT_ANY`、`AND_ALL`。
@@ -451,7 +451,7 @@ sequenceDiagram
   - 默认禁止 Agent 执行访问宿主机敏感目录或破坏性系统命令。
 
 ### 8.4 生态兼容与可扩展性
-- **资产迁移零阻力**：支持直接指向或导入用户本地 [SillyTavern](file:///Users/dbydd/manual_install_pkgs/SillyTavern) 目录中的角色卡、世界书、正则预设。
+- **资产迁移零阻力**：支持直接指向或导入用户本地 SillyTavern 目录中的角色卡、世界书、正则预设。
 - **Pi 生态原生兼容**：Agent 的技能（Skills）、扩展（Extensions）与 MCP 配置遵循标准 Pi 规范，可直接复用用户已有的 Pi 插件（例如本地记忆插件等）。
 
 ---
