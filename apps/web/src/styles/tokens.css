@@ -9,7 +9,11 @@
      ------------------------------------------------------------------------ */
   --bg-void: #05080b;
   --bg-canvas: #070b0e;
-  --bg-panel: rgba(16, 22, 27, 0.72);
+  --lg-fg-alpha: 0.48;
+  --lg-fg-alpha-strong: 0.7;
+  --lg-fg-alpha-panel: 0.62;
+  --lg-fg-alpha-modal: 0.88;
+  --bg-panel: rgba(16, 22, 27, var(--lg-fg-alpha-panel));
   --bg-surface: rgba(255, 255, 255, 0.055);
   --bg-elevated: rgba(255, 255, 255, 0.095);
   --bg-input: rgba(4, 8, 11, 0.38);
@@ -38,10 +42,10 @@
   --safe-soft: rgba(95, 211, 148, 0.15);
 
   /* ---------------------------- Glass material ---------------------------- */
-  --glass-fill: rgba(20, 28, 34, 0.46);
-  --glass-fill-strong: rgba(16, 22, 28, 0.7);
+  --glass-fill: rgba(20, 28, 34, var(--lg-fg-alpha));
+  --glass-fill-strong: rgba(16, 22, 28, var(--lg-fg-alpha-strong));
   --glass-fill-raised: rgba(255, 255, 255, 0.07);
-  --glass-fill-modal: rgba(14, 20, 25, 0.9);
+  --glass-fill-modal: rgba(14, 20, 25, var(--lg-fg-alpha-modal));
   --glass-tint: linear-gradient(
     155deg,
     rgba(255, 255, 255, 0.11) 0%,
@@ -91,19 +95,11 @@
 
 /* Glass intensity variants (driven by appearanceVM -> <html data-glass>) */
 :root[data-glass='clear'] {
-  --glass-fill: rgba(20, 28, 34, 0.26);
-  --glass-fill-strong: rgba(16, 22, 28, 0.52);
-  --bg-panel: rgba(16, 22, 27, 0.56);
-  --glass-fill-modal: rgba(14, 20, 25, 0.82);
-  --glass-blur: 18px;
+  --glass-blur: 16px;
   --glass-saturate: 190%;
 }
 
 :root[data-glass='frosted'] {
-  --glass-fill: rgba(22, 30, 36, 0.62);
-  --glass-fill-strong: rgba(18, 24, 30, 0.82);
-  --bg-panel: rgba(16, 22, 27, 0.84);
-  --glass-fill-modal: rgba(14, 20, 25, 0.95);
   --glass-blur: 44px;
   --glass-saturate: 150%;
 }

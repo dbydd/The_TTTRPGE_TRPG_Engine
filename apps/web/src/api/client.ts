@@ -23,6 +23,7 @@ import type {
   PuppetControlMode,
   PuppetLLMConfig,
   SandboxWidgetSpec,
+  SceneBackdropConfig,
   SharedAgentRef,
   SharedAgentSummary,
   StickerItem,
@@ -261,6 +262,23 @@ export const trpgApi = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+
+  updateSceneBackdrop: (patch: {
+    clear?: boolean;
+    assetId?: string;
+    imageUrl?: string;
+    label?: string;
+    imageOpacity?: number;
+    blurPx?: number;
+    foregroundOpacity?: number;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot; sceneBackdrop: SceneBackdropConfig | null }>(
+      '/api/campaign/backdrop',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
 
   retryTableMessage: (messageId: string) =>
     apiJson<{ campaign: CampaignSnapshot }>('/api/table/retry', {

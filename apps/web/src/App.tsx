@@ -99,6 +99,7 @@ export const App: React.FC = () => {
     mobileTab,
     mobileBridgeNotice,
     realtimeStatus,
+    sceneBackdrop,
   } = useAppSelector((s) => ({
     campaignId: s.campaign?.id ?? null,
     campaignTitle: s.campaign?.title ?? '',
@@ -110,6 +111,7 @@ export const App: React.FC = () => {
     mobileTab: s.mobileTab,
     mobileBridgeNotice: s.mobileBridgeNotice,
     realtimeStatus: s.realtimeStatus,
+    sceneBackdrop: s.campaign?.sceneBackdrop ?? null,
   }));
   const aiActivity = useAppSelector((s) => deriveAiActivity(s.campaign));
   const { prefs, effectiveMotion, layoutMode, tabDirection, menuOpen, panelOpen } =
@@ -124,7 +126,12 @@ export const App: React.FC = () => {
 
   useEffect(() => workspaceVM.init(), [workspaceVM]);
   useEffect(() => appearanceVM.init(), [appearanceVM]);
-  useAppearanceDocumentSync({ prefs, effectiveMotion, layoutMode });
+  useAppearanceDocumentSync({
+    prefs,
+    effectiveMotion,
+    layoutMode,
+    hasBackdropImage: Boolean(sceneBackdrop?.imageUrl),
+  });
   useLiquidInteractions({ specular: prefs.specular, motion: effectiveMotion });
 
   const [roleRef, roleRect] = useSlidingIndicator<HTMLDivElement>(
@@ -140,7 +147,7 @@ export const App: React.FC = () => {
   if (loadError) {
     return (
       <>
-        <LiquidBackdrop />
+        <LiquidBackdrop sceneBackdrop={sceneBackdrop} />
         <LiquidSplash error={loadError} />
       </>
     );
@@ -149,7 +156,7 @@ export const App: React.FC = () => {
   if (!campaignId) {
     return (
       <>
-        <LiquidBackdrop />
+        <LiquidBackdrop sceneBackdrop={sceneBackdrop} />
         <LiquidSplash />
       </>
     );
@@ -164,7 +171,7 @@ export const App: React.FC = () => {
 
   return (
     <>
-      <LiquidBackdrop />
+      <LiquidBackdrop sceneBackdrop={sceneBackdrop} />
       <div className="app-shell" data-layout={layoutMode}>
         <header className="topbar">
           <div className="topbar-left">

@@ -1,11 +1,29 @@
-import React, { useEffect, useRef } from 'react';
-import { Droplets, Hand, Orbit, RotateCcw, Sparkles, Vibrate, Waves, X } from 'lucide-react';
-import { useAppearanceSelector, useAppearanceViewModel } from '../../viewmodels';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Droplets,
+  Hand,
+  Image as ImageIcon,
+  Orbit,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Upload,
+  Vibrate,
+  Waves,
+  X,
+} from 'lucide-react';
+import {
+  useAppSelector,
+  useAppearanceSelector,
+  useAppearanceViewModel,
+  useWorkspaceViewModel,
+} from '../../viewmodels';
 import type {
   AmbientTheme,
   GlassIntensity,
   MotionPreference,
 } from '../../models/appearanceRepository';
+import type { AssetItem } from '../../types/trpg';
 import { useSlidingIndicator } from './liquidHooks';
 
 const MOTION_OPTIONS: ReadonlyArray<[MotionPreference, string]> = [
@@ -21,12 +39,27 @@ const GLASS_OPTIONS: ReadonlyArray<[GlassIntensity, string]> = [
   ['solid', '实色'],
 ];
 
+const GLASS_PRESET_ALPHA: Record<Exclude<GlassIntensity, 'solid'>, number> = {
+  clear: 0.26,
+  regular: 0.48,
+  frosted: 0.66,
+};
+
 const AMBIENT_OPTIONS: ReadonlyArray<[AmbientTheme, string, string]> = [
-  ['aurora', '极光', 'linear-gradient(135deg,#2dd4bf,#818cf8 55%,#f0abfc)'],
+  ['abyss', '深海', 'linear-gradient(135deg,#0ea5e9,#1e3a8a 55%,#14b8a6)'],
   ['ember', '余烬', 'linear-gradient(135deg,#f59e0b,#ef4444 55%,#a855f7)'],
-  ['abyss', '深渊', 'linear-gradient(135deg,#0ea5e9,#1e3a8a 55%,#14b8a6)'],
-  ['off', '关闭', 'linear-gradient(135deg,#1f2937,#111827)'],
+  ['aurora', '极光', 'linear-gradient(135deg,#2dd4bf,#818cf8 55%,#f0abfc)'],
+  ['off', '纯暗', 'linear-gradient(135deg,#1f2937,#111827)'],
 ];
+
+const CATEGORY_RANK: Record<AssetItem['category'], number> = {
+  scene_bg: 0,
+  quest_art: 1,
+  outfit: 2,
+  turnaround: 3,
+  puppet_avatar: 4,
+  player_avatar: 5,
+};
 
 function LiquidSegment<T extends string>(props: {
   label: string;
@@ -90,16 +123,44 @@ const LiquidToggle: React.FC<{
 );
 
 /**
- * Glass popover (desktop) / bottom sheet (portrait) bound to appearanceVM.
+ * Glass popover (desktop) / bottom sheet (portrait) bound to appearanceVM + workspaceVM.
  */
 export const AppearancePanel: React.FC = () => {
   const vm = useAppearanceViewModel();
+  const workspaceVM = useWorkspaceViewModel();
   const { open, prefs, layoutMode } = useAppearanceSelector((s) => ({
     open: s.panelOpen,
     prefs: s.prefs,
     layoutMode: s.layoutMode,
   }));
+  const { assets, sceneBackdrop, userRole } = useAppSelector((s) => ({
+    assets: s.campaign?.assets || [],
+    sceneBackdrop: s.campaign?.sceneBackdrop ?? null,
+    userRole: s.userRole,
+  }));
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [uploadingBackdrop, setUploadingBackdrop] = useState(false);
+
+  const serverImgOpacity = sceneBackdrop?.imageOpacity ?? 0.78;
+  const serverBlurPx = sceneBackdrop?.blurPx ?? 2;
+  const [localImgOpacity, setLocalImgOpacity] = useState(serverImgOpacity);
+  const [localBlurPx, setLocalBlurPx] = useState(serverBlurPx);
+
+  useEffect(() => {
+    setLocalImgOpacity(serverImgOpacity);
+  }, [serverImgOpacity]);
+
+  useEffect(() => {
+    setLocalBlurPx(serverBlurPx);
+  }, [serverBlurPx]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -111,7 +172,39 @@ export const AppearancePanel: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, vm]);
 
+  const sortedAssets = useMemo(
+    () =>
+      [...assets]
+        .filter((a) => Boolean(a.url))
+        .sort((a, b) => (CATEGORY_RANK[a.category] ?? 9) - (CATEGORY_RANK[b.category] ?? 9)),
+    [assets]
+  );
+
   if (!open) return null;
+
+  const hasImage = Boolean(sceneBackdrop?.imageUrl);
+  const canEditCampaignBackdrop = userRole !== 'spectator';
+  const fgPct = Math.round((prefs.glass === 'solid' ? 1 : prefs.foregroundOpacity) * 100);
+
+  const scheduleBackdropPatch = (patch: { imageOpacity?: number; blurPx?: number }) => {
+    if (!canEditCampaignBackdrop) return;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => {
+      void workspaceVM.updateSceneBackdrop(patch);
+    }, 150);
+  };
+
+  const handleUploadFile: React.ChangeEventHandler<HTMLInputElement> = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !canEditCampaignBackdrop) return;
+    setUploadingBackdrop(true);
+    try {
+      await workspaceVM.uploadBackdropAsset(file);
+    } finally {
+      setUploadingBackdrop(false);
+    }
+  };
 
   return (
     <div className="lg-panel-scrim" data-layout={layoutMode} onClick={vm.closePanel}>
@@ -136,9 +229,188 @@ export const AppearancePanel: React.FC = () => {
         </header>
 
         <div className="lg-panel-body">
+          {/* 场景背景图片（从素材库挑选 / 上传，支持 Agent 动态修改） */}
           <div className="lg-field">
-            <span className="lg-field-label">环境光</span>
-            <div className="lg-swatches" role="radiogroup" aria-label="环境光">
+            <div className="lg-field-head">
+              <span className="lg-field-label">
+                <ImageIcon size={13} />
+                场景背景图片（素材库）
+              </span>
+              <div className="lg-field-actions">
+                {canEditCampaignBackdrop && (
+                  <>
+                    <button
+                      type="button"
+                      className="lg-mini-btn"
+                      disabled={uploadingBackdrop}
+                      onClick={() => uploadInputRef.current?.click()}
+                    >
+                      <Upload size={12} />
+                      {uploadingBackdrop ? '上传中…' : '上传图片'}
+                    </button>
+                    <input
+                      ref={uploadInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                      hidden
+                      onChange={handleUploadFile}
+                    />
+                  </>
+                )}
+                {hasImage && canEditCampaignBackdrop && (
+                  <button
+                    type="button"
+                    className="lg-mini-btn is-danger"
+                    onClick={() => void workspaceVM.updateSceneBackdrop({ clear: true })}
+                    title="清除工作台背景图，恢复纯氛围底色"
+                  >
+                    <Trash2 size={12} />
+                    清除
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {hasImage && (
+              <div className="lg-backdrop-current">
+                <img src={sceneBackdrop!.imageUrl} alt={sceneBackdrop?.label || '当前背景'} />
+                <div className="lg-backdrop-current-meta">
+                  <span className="lg-backdrop-current-name">
+                    {sceneBackdrop?.label || '自定义场景背景'}
+                  </span>
+                  <span className="lg-backdrop-current-by">
+                    {sceneBackdrop?.updatedBy?.startsWith('agent:')
+                      ? '由 AI Agent 切换'
+                      : '当前全团共享背景'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {sortedAssets.length > 0 ? (
+              <div className="lg-asset-picker" role="listbox" aria-label="从素材库选择背景">
+                {sortedAssets.map((asset) => {
+                  const active =
+                    sceneBackdrop?.assetId === asset.id || sceneBackdrop?.imageUrl === asset.url;
+                  return (
+                    <button
+                      key={asset.id}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      disabled={!canEditCampaignBackdrop}
+                      className={`lg-asset-thumb-btn ${active ? 'is-active' : ''}`}
+                      onClick={() =>
+                        void workspaceVM.updateSceneBackdrop({
+                          assetId: asset.id,
+                          label: asset.name,
+                        })
+                      }
+                      title={`${asset.name}（点击设为背景）`}
+                    >
+                      <img src={asset.url} alt={asset.name} loading="lazy" />
+                      <span>{asset.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="lg-empty-hint">
+                素材库暂无图片，可点右上「上传图片」或在对话中让 KP 生图并切换背景。
+              </div>
+            )}
+
+            {!canEditCampaignBackdrop && (
+              <div className="lg-empty-hint">
+                观战视角不可修改全团共享背景，下方的「前景不透明度」可随个人喜好调节。
+              </div>
+            )}
+
+            {hasImage && (
+              <div className="lg-sliders-group">
+                <label className="lg-slider-row">
+                  <span className="lg-slider-head">
+                    <span>背景亮度</span>
+                    <span className="tabular">{Math.round(localImgOpacity * 100)}%</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={15}
+                    max={100}
+                    step={5}
+                    disabled={!canEditCampaignBackdrop}
+                    value={Math.round(localImgOpacity * 100)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value) / 100;
+                      setLocalImgOpacity(next);
+                      scheduleBackdropPatch({ imageOpacity: next });
+                    }}
+                  />
+                </label>
+                <label className="lg-slider-row">
+                  <span className="lg-slider-head">
+                    <span>背景柔和模糊</span>
+                    <span className="tabular">{Math.round(localBlurPx)} px</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={24}
+                    step={1}
+                    disabled={!canEditCampaignBackdrop}
+                    value={Math.round(localBlurPx)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setLocalBlurPx(next);
+                      scheduleBackdropPatch({ blurPx: next });
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* 前景透明度滑杆：直接控制毛玻璃卡片不透明度 */}
+          <div className="lg-field">
+            <label className="lg-slider-row">
+              <span className="lg-slider-head">
+                <span className="lg-field-label">前景玻璃不透明度</span>
+                <span className="tabular">{prefs.glass === 'solid' ? '实色 100%' : `${fgPct}%`}</span>
+              </span>
+              <input
+                type="range"
+                min={12}
+                max={95}
+                step={2}
+                value={Math.round((prefs.foregroundOpacity ?? 0.48) * 100)}
+                onChange={(e) => {
+                  const next = Number(e.target.value) / 100;
+                  if (prefs.glass === 'solid') {
+                    vm.setPreference('glass', 'regular');
+                  }
+                  vm.setPreference('foregroundOpacity', next);
+                }}
+              />
+            </label>
+          </div>
+
+          <LiquidSegment
+            label="玻璃质感"
+            value={prefs.glass}
+            options={GLASS_OPTIONS}
+            onChange={(v) => {
+              vm.setPreference('glass', v);
+              if (v !== 'solid') {
+                vm.setPreference('foregroundOpacity', GLASS_PRESET_ALPHA[v]);
+              }
+            }}
+          />
+
+          <div className="lg-field">
+            <span className="lg-field-label">
+              {hasImage ? '底色氛围（无背景图时显示）' : '底色氛围'}
+            </span>
+            <div className="lg-swatches" role="radiogroup" aria-label="底色氛围">
               {AMBIENT_OPTIONS.map(([id, label, gradient]) => (
                 <button
                   key={id}
@@ -155,12 +427,6 @@ export const AppearancePanel: React.FC = () => {
             </div>
           </div>
 
-          <LiquidSegment
-            label="玻璃质感"
-            value={prefs.glass}
-            options={GLASS_OPTIONS}
-            onChange={(v) => vm.setPreference('glass', v)}
-          />
           <LiquidSegment
             label="动效强度"
             value={prefs.motion}

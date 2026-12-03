@@ -24,6 +24,8 @@ export interface AppearancePreferences {
   motion: MotionPreference;
   /** Glass translucency. `solid` disables backdrop blur (performance mode). */
   glass: GlassIntensity;
+  /** Foreground glass panel opacity (0.12 ~ 0.95). Lower lets the background artwork show through. */
+  foregroundOpacity: number;
   /** Animated ambient backdrop palette behind the glass layers. */
   ambient: AmbientTheme;
   /** Pointer-tracked specular highlight on glass surfaces. */
@@ -37,7 +39,8 @@ export interface AppearancePreferences {
 export const DEFAULT_APPEARANCE: AppearancePreferences = {
   motion: 'system',
   glass: 'regular',
-  ambient: 'aurora',
+  foregroundOpacity: 0.48,
+  ambient: 'abyss',
   specular: true,
   swipeNavigation: true,
   haptics: true,
@@ -46,6 +49,11 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
 const MOTION_VALUES: ReadonlyArray<MotionPreference> = ['system', 'full', 'reduced'];
 const GLASS_VALUES: ReadonlyArray<GlassIntensity> = ['clear', 'regular', 'frosted', 'solid'];
 const AMBIENT_VALUES: ReadonlyArray<AmbientTheme> = ['aurora', 'ember', 'abyss', 'off'];
+
+export function clampForegroundOpacity(value: unknown, fallback = DEFAULT_APPEARANCE.foregroundOpacity): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.round(Math.min(0.95, Math.max(0.12, value)) * 100) / 100;
+}
 
 /** Defensive normalizer: unknown / partial / legacy payloads collapse to defaults. */
 export function normalizeAppearance(raw: unknown): AppearancePreferences {
@@ -57,6 +65,7 @@ export function normalizeAppearance(raw: unknown): AppearancePreferences {
   return {
     motion: pick(src.motion, MOTION_VALUES, DEFAULT_APPEARANCE.motion),
     glass: pick(src.glass, GLASS_VALUES, DEFAULT_APPEARANCE.glass),
+    foregroundOpacity: clampForegroundOpacity(src.foregroundOpacity, DEFAULT_APPEARANCE.foregroundOpacity),
     ambient: pick(src.ambient, AMBIENT_VALUES, DEFAULT_APPEARANCE.ambient),
     specular: bool(src.specular, DEFAULT_APPEARANCE.specular),
     swipeNavigation: bool(src.swipeNavigation, DEFAULT_APPEARANCE.swipeNavigation),

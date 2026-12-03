@@ -9,8 +9,9 @@ export function useAppearanceDocumentSync(opts: {
   prefs: AppearancePreferences;
   effectiveMotion: 'full' | 'reduced';
   layoutMode: 'desktop' | 'portrait';
+  hasBackdropImage?: boolean;
 }): void {
-  const { prefs, effectiveMotion, layoutMode } = opts;
+  const { prefs, effectiveMotion, layoutMode, hasBackdropImage } = opts;
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const root = document.documentElement;
@@ -19,7 +20,32 @@ export function useAppearanceDocumentSync(opts: {
     root.dataset.ambient = prefs.ambient;
     root.dataset.specular = prefs.specular ? 'on' : 'off';
     root.dataset.layout = layoutMode;
-  }, [prefs.glass, prefs.ambient, prefs.specular, effectiveMotion, layoutMode]);
+    root.dataset.backdropImage = hasBackdropImage ? 'on' : 'off';
+
+    if (prefs.glass === 'solid') {
+      root.style.removeProperty('--lg-fg-alpha');
+      root.style.removeProperty('--lg-fg-alpha-strong');
+      root.style.removeProperty('--lg-fg-alpha-panel');
+      root.style.removeProperty('--lg-fg-alpha-modal');
+    } else {
+      const alpha = Math.min(0.95, Math.max(0.12, prefs.foregroundOpacity ?? 0.48));
+      root.style.setProperty('--lg-fg-alpha', alpha.toFixed(2));
+      root.style.setProperty('--lg-fg-alpha-strong', Math.min(0.96, alpha + 0.22).toFixed(2));
+      root.style.setProperty('--lg-fg-alpha-panel', Math.min(0.95, alpha + 0.14).toFixed(2));
+      root.style.setProperty(
+        '--lg-fg-alpha-modal',
+        Math.min(0.97, Math.max(0.68, alpha + 0.38)).toFixed(2)
+      );
+    }
+  }, [
+    prefs.glass,
+    prefs.foregroundOpacity,
+    prefs.ambient,
+    prefs.specular,
+    effectiveMotion,
+    layoutMode,
+    hasBackdropImage,
+  ]);
 }
 
 /* -------------------------------------------------------------------------- */

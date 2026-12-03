@@ -76,6 +76,11 @@ describe('appearance model', () => {
       ...DEFAULT_APPEARANCE,
       motion: 'full',
     });
+    expect(normalizeAppearance({ foregroundOpacity: 0.01 }).foregroundOpacity).toBe(0.12);
+    expect(normalizeAppearance({ foregroundOpacity: 2.5 }).foregroundOpacity).toBe(0.95);
+    expect(normalizeAppearance({ foregroundOpacity: 'nan' }).foregroundOpacity).toBe(
+      DEFAULT_APPEARANCE.foregroundOpacity
+    );
   });
 
   it('resolves motion against the OS preference', () => {

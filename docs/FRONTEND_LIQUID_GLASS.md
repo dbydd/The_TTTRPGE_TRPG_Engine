@@ -23,13 +23,15 @@ Branch: `feat/liquid-glass-ui`
 Glass hosts (`.pane`, `.topbar`, modal windows…) never carry `backdrop-filter`/`filter`/`opacity` themselves — the refractive layer is painted on `::before` (z-index −1). This matters because legacy panes render `position: fixed` modals/lightboxes internally; a `backdrop-filter` on the pane would make it their containing block and trap them inside the pane. Entrance animations on hosts are transform-only for the same reason; inner content fades separately.
 
 ### Appearance options (外观与动效 ✨ button)
-Ambient palette (极光 / 余烬 / 深渊 / 关闭), glass intensity (通透 / 标准 / 磨砂 / 实色 = no blur, perf mode), motion (跟随系统 / 完整 / 减弱), pointer specular highlight, portrait swipe navigation, haptics.
+- **Scene image backdrop** (`campaign.sceneBackdrop`, shared via `PATCH /api/campaign/backdrop` and AI agent tool `set_scene_backdrop`): pick or upload any image from the campaign asset library (`assets.json`), tune background brightness (`imageOpacity`) & blur (`blurPx`), or clear back to pure ambient backdrop.
+- **Foreground glass opacity** (`foregroundOpacity`: `0.12`–`0.95` via `--lg-fg-alpha*`), glass preset (通透 / 标准 / 磨砂 / 实色), ambient palette (深海 / 余烬 / 极光 / 纯暗 — hidden automatically when a scene image is active), motion (跟随系统 / 完整 / 减弱), pointer specular highlight, portrait swipe navigation, haptics.
 
 ---
 
-## Backend handoff (for the server agent)
+## Backend handoff / contracts
 
-The frontend already works fully offline using `localStorage`. To persist appearance per campaign/viewer, implement this contract — the frontend's `createLayeredAppearanceRepository` will pick it up automatically (it falls back silently while the endpoint returns 404).
+- `PATCH /api/campaign/backdrop` + `set_scene_backdrop` agent tool: implemented server-side (`apps/server/src/services/sceneBackdrop.ts`, `project.json#sceneBackdrop`), synced via WebSocket `campaign_sync`.
+- `GET / PUT /api/ui/preferences`: optional per-viewer UI preference storage; the frontend works fully offline via `localStorage` (`createLayeredAppearanceRepository` falls back silently while the endpoint returns 404).
 
 ### `GET /api/ui/preferences`
 Headers: `X-TTTRPGE-Role: human_pl | human_kp | spectator`
@@ -40,7 +42,8 @@ Response `200`:
   "preferences": {
     "motion": "system",
     "glass": "regular",
-    "ambient": "aurora",
+    "foregroundOpacity": 0.48,
+    "ambient": "abyss",
     "specular": true,
     "swipeNavigation": true,
     "haptics": true
@@ -55,6 +58,7 @@ Body: `{ "preferences": AppearancePreferences }` → Response `200` echoing the 
 Validation (mirror `normalizeAppearance` in `appearanceRepository.ts`):
 - `motion ∈ {system, full, reduced}`
 - `glass ∈ {clear, regular, frosted, solid}`
+- `foregroundOpacity ∈ [0.12, 0.95]`
 - `ambient ∈ {aurora, ember, abyss, off}`
 - `specular`, `swipeNavigation`, `haptics`: boolean
 - Unknown keys ignored; invalid values fall back to defaults.

@@ -107,6 +107,7 @@ const EXACT_DESCRIPTIONS: Record<string, ApiRequestDescription> = {
   'POST /api/widgets/event': { label: '画布事件', aiTurn: false },
   'POST /api/widgets/select': { label: '切换画布标签', aiTurn: false },
   'POST /api/widgets/cycle': { label: '切换画布标签', aiTurn: false },
+  'PATCH /api/campaign/backdrop': { label: '调整场景背景', aiTurn: false },
   'GET /api/campaign': { label: '同步战役状态', aiTurn: false },
 };
 

@@ -92,6 +92,34 @@ subscribeApiActivity(noticeVM.handleApiActivity);
     });
   });
 }
+// ---- Agent-driven sceneBackdrop.foregroundOpacity live sync ----
+{
+  let initializedCampId: string | null = null;
+  let lastAgentStamp: string | null = null;
+  appStore.subscribe(() => {
+    const campaign = appStore.getState().campaign;
+    if (!campaign) return;
+    const sb = campaign.sceneBackdrop;
+    const stamp = sb?.updatedAt ? `${sb.updatedAt}|${sb.foregroundOpacity ?? ''}` : null;
+    if (initializedCampId !== campaign.id) {
+      initializedCampId = campaign.id;
+      lastAgentStamp = stamp;
+      return;
+    }
+    if (
+      sb &&
+      stamp &&
+      stamp !== lastAgentStamp &&
+      sb.updatedBy?.startsWith('agent:') &&
+      typeof sb.foregroundOpacity === 'number'
+    ) {
+      lastAgentStamp = stamp;
+      appearanceVM.setPreference('foregroundOpacity', sb.foregroundOpacity);
+    } else if (stamp !== lastAgentStamp) {
+      lastAgentStamp = stamp;
+    }
+  });
+}
 
 export function useNoticeSelector<TSelected>(
   selector: (state: NoticeState) => TSelected,

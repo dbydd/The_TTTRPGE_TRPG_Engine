@@ -564,6 +564,20 @@ export interface ModelRoutingConfig {
   inheritHostPiPlugins?: boolean; // Optional: also discover ~/.pi/agent extensions & skills
 }
 
+export interface SceneBackdropConfig {
+  imageUrl: string;
+  assetId?: string;
+  label?: string;
+  /** Background image visibility / brightness (0.15 ~ 1.0, default 0.78). */
+  imageOpacity?: number;
+  /** Soft backdrop blur on the background photo in px (0 ~ 24, default 2). */
+  blurPx?: number;
+  /** Optional foreground glass opacity (0.12 ~ 0.95) suggested by an agent or preset. */
+  foregroundOpacity?: number;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
 export interface CampaignSnapshot {
   id: string;
   title: string;
@@ -591,6 +605,7 @@ export interface CampaignSnapshot {
   maxAutonomousTurns?: number;
   humanControlMode?: PuppetControlMode;
   diceRuleset?: DiceRulesetId;
+  sceneBackdrop?: SceneBackdropConfig | null;
 }
 
 export type DiscoveredModelCategory =
