@@ -256,6 +256,18 @@ interface ManagedSession {
 
 const PRONOUN_NAMES = new Set(['你', '我', '您', 'you', 'me', 'user']);
 
+/** 调用了这些工具即视为本轮已对点名做出可见回应（桌边、舞台、骰子、画布或频道变化）。 */
+const VISIBLE_OUTPUT_TOOLS = new Set([
+  'post_table_message',
+  'kp_narrate',
+  'direct_puppet',
+  'kp_dice',
+  'resolve_pending_check',
+  'dispatch_widget_event',
+  'create_channel',
+  'kp_checkpoint',
+]);
+
 export function formatAgentLabelForAi(
   agent: Pick<PiAgentProfile, 'id' | 'name' | 'kind' | 'boundPuppetName'>,
   viewerAgentId?: string
@@ -3556,6 +3568,50 @@ export class PiSessionHub {
           managed.currentRunPostedMessageIds.push(msgId);
           await this.injectTableMessageToPeers(projectId, msg, { triggerTurn: false });
         }
+      }
+    }
+
+    // 点名却「什么都没发生」：没有发言、没有纯文本、也没调用任何会产生可见结果的工具。
+    // 常见于免费模型空回复，或只读了历史就结束。以前玩家只能看着沉默，这里补一张可重试的失败卡。
+    if (
+      forcePostIfUnposted &&
+      managed.currentRunPostedMessageIds.length === 0 &&
+      !res.lastAssistantText &&
+      !managed.currentRunCalledTools.some((t) => VISIBLE_OUTPUT_TOOLS.has(t))
+    ) {
+      const camp = this.host.loadCampaign(projectId);
+      const ag = camp.agents.find((a) => a.id === agentId);
+      const ch = camp.channels.find((c) => c.id === channelId) || camp.channels[0];
+      if (ag && ch) {
+        const msgId = `ooc-silent-${Date.now()}`;
+        camp.tableMessages.push({
+          id: msgId,
+          channel: ch.id,
+          authorId: ag.id,
+          authorName: ag.name,
+          authorAvatarUrl: ag.avatarUrl,
+          authorKind: ag.kind === 'kp' ? 'kp' : 'ai_pl',
+          roleHint: ag.kind === 'kp' ? '主持人' : `控 ${ag.boundPuppetName}`,
+          timestamp: nowTime(),
+          isWhisper: ch.kind !== 'main',
+          body: `【本轮没有产出回复】${ag.name} 结束了思考，但模型没有返回任何可见内容（常见于免费模型空回复或上游限流）。可点下方「手动重试」，或在「项目设置」换一个模型。`,
+          toolTrace: [
+            {
+              tool: 'pi_session_empty',
+              summary: managed.currentRunCalledTools.length
+                ? `仅调用了 ${managed.currentRunCalledTools.slice(0, 4).join('、')}`
+                : '未调用任何工具，也没有文本输出',
+            },
+          ],
+          failed: true,
+          retryContext: {
+            promptText: managed.currentRunPromptText,
+            responderId: ag.id,
+          },
+        });
+        this.host.saveCampaign(projectId, camp);
+        this.host.broadcastCampaign(camp);
+        managed.currentRunPostedMessageIds.push(msgId);
       }
     }
 
