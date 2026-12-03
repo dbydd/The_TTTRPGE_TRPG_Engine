@@ -11,6 +11,7 @@ import type { RealtimeHub } from './realtimeHub';
 import type { StageOrchestrator } from './stageOrchestrator';
 import type { StickerService } from './stickerService';
 import type { TableOrchestrator } from './tableOrchestrator';
+import type { TurnQueue } from './turnQueue';
 
 export interface ServerPaths {
   repoRoot: string;
@@ -31,6 +32,8 @@ export interface ServerContext {
   table: TableOrchestrator;
   modelCatalog: ModelCatalogService;
   piObservatory: PiObservatoryService;
+  /** Background AI turn queue; absent in hand-built test contexts (routes then run turns inline). */
+  turns?: TurnQueue;
   paths: ServerPaths;
 }
 

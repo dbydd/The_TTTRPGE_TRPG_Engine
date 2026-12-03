@@ -38,6 +38,8 @@ export interface AppModelState {
   canvasTab: CanvasTabId;
   mobileTab: MobileTabId;
   mobileBridgeNotice: MobileBridgeNotice | null;
+  /** Realtime socket lifecycle (drives the connection dot + reconnect notice). */
+  realtimeStatus: 'connecting' | 'online' | 'reconnecting';
   selectedZoneId: string;
   activeChannelId: string;
   aiPaused: boolean;
@@ -264,6 +266,7 @@ export function createDefaultAppState(initial?: Partial<AppModelState>): AppMode
     canvasTab: tabs.canvasTab,
     mobileTab: tabs.mobileTab,
     mobileBridgeNotice: null,
+    realtimeStatus: 'connecting',
     selectedZoneId: '',
     activeChannelId: 'main',
     aiPaused: false,

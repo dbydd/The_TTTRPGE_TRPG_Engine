@@ -30,6 +30,16 @@ export interface WorkspaceViewModel {
   inspectPrompt: (entry: StageEntry | null) => void;
   popDirector: (frameId?: string) => Promise<void>;
   clearDirectors: () => Promise<void>;
+  updateSceneBackdrop: (patch: {
+    clear?: boolean;
+    assetId?: string;
+    imageUrl?: string;
+    label?: string;
+    imageOpacity?: number;
+    blurPx?: number;
+    foregroundOpacity?: number;
+  }) => Promise<void>;
+  uploadBackdropAsset: (file: File, name?: string) => Promise<void>;
 }
 
 export function createWorkspaceViewModel(
@@ -107,6 +117,10 @@ export function createWorkspaceViewModel(
       (widgetEvent) => {
         if (!active || initGeneration !== myGen) return;
         store.setState({ lastWidgetDispatchEvent: widgetEvent });
+      },
+      (status) => {
+        if (!active || initGeneration !== myGen) return;
+        store.setState({ realtimeStatus: status });
       }
     );
     unsubscribeRealtime = unsub;
@@ -229,6 +243,36 @@ export function createWorkspaceViewModel(
     store.setState({ campaign: res.campaign });
   };
 
+  const updateSceneBackdrop: WorkspaceViewModel['updateSceneBackdrop'] = async (patch) => {
+    const res = await repo.updateSceneBackdrop(patch);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const uploadBackdropAsset: WorkspaceViewModel['uploadBackdropAsset'] = async (file, name) => {
+    const beforeIds = new Set((store.getState().campaign?.assets || []).map((a) => a.id));
+    const stem = (name || file.name.replace(/\.[^.]+$/, '') || '场景背景').trim();
+    const uploaded = await repo.uploadAsset({
+      file,
+      name: stem,
+      category: 'scene_bg',
+      tags: '工作台背景',
+      description: '从外观面板上传的场景背景图片',
+    });
+    const added =
+      uploaded.campaign.assets.find((a) => !beforeIds.has(a.id)) ||
+      uploaded.campaign.assets.find((a) => a.name === stem && a.category === 'scene_bg') ||
+      uploaded.campaign.assets[0];
+    if (!added) {
+      store.setState({ campaign: uploaded.campaign });
+      return;
+    }
+    const res = await repo.updateSceneBackdrop({
+      assetId: added.id,
+      label: added.name,
+    });
+    store.setState({ campaign: res.campaign });
+  };
+
   return {
     init,
     dispose,
@@ -252,5 +296,7 @@ export function createWorkspaceViewModel(
     inspectPrompt,
     popDirector,
     clearDirectors,
+    updateSceneBackdrop,
+    uploadBackdropAsset,
   };
 }

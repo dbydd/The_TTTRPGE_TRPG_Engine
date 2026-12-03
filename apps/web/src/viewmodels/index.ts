@@ -1,6 +1,17 @@
 import { createAppModelStore, type AppModelState } from '../models/appStore';
 import { httpCampaignRepository } from '../models/campaignRepository';
 import { shallowEqual, useStoreSelector } from '../mvvm/observableStore';
+import { getApiViewerRole, subscribeApiActivity } from '../api/client';
+import {
+  createHttpAppearanceRepository,
+  createLayeredAppearanceRepository,
+  localAppearanceRepository,
+} from '../models/appearanceRepository';
+import {
+  createAppearanceViewModel,
+  type AppearanceState,
+  type AppearanceViewModel,
+} from './appearanceViewModel';
 import {
   createAgentWorkbenchViewModel,
   type AgentWorkbenchState,
@@ -16,6 +27,12 @@ import {
 import { createStageViewModel, type StageViewModel } from './stageViewModel';
 import { createTableViewModel, type TableViewModel } from './tableViewModel';
 import { createWorkspaceViewModel, type WorkspaceViewModel } from './workspaceViewModel';
+import {
+  createNoticeViewModel,
+  describeModelSetupHint,
+  type NoticeState,
+  type NoticeViewModel,
+} from './noticeViewModel';
 
 export const appStore = createAppModelStore();
 export const campaignRepo = httpCampaignRepository;
@@ -36,6 +53,85 @@ export const agentWorkbenchVM: AgentWorkbenchViewModel = createAgentWorkbenchVie
   managementVM
 );
 
+// ---- Notice centre: transport failures, slow AI turns, realtime drops ----
+export const noticeVM: NoticeViewModel = createNoticeViewModel();
+subscribeApiActivity(noticeVM.handleApiActivity);
+{
+  let lastRealtime = appStore.getState().realtimeStatus;
+  appStore.subscribe(() => {
+    const next = appStore.getState().realtimeStatus;
+    if (next === lastRealtime) return;
+    lastRealtime = next;
+    noticeVM.setConnection(next);
+  });
+}
+// ---- First-run hint: table AI not wired to a real model ----
+{
+  const hinted = new Set<string>();
+  let lastHint: string | null = null;
+  appStore.subscribe(() => {
+    const campaign = appStore.getState().campaign;
+    if (!campaign) return;
+    const hint = describeModelSetupHint(campaign.modelConfig);
+    if (hint === lastHint) return;
+    lastHint = hint;
+    if (!hint) {
+      noticeVM.dismissKey('setup:model');
+      return;
+    }
+    const key = `${campaign.id}|${hint}`;
+    if (hinted.has(key)) return;
+    hinted.add(key);
+    noticeVM.push({
+      key: 'setup:model',
+      tone: 'info',
+      title: '还没接上真实模型',
+      detail: `${hint}可在设置里填入 OpenAI 兼容地址（如 OpenRouter 免费模型）。`,
+      ttlMs: null,
+      action: { label: '去设置', run: () => workspaceVM.openSettings() },
+    });
+  });
+}
+// ---- Agent-driven sceneBackdrop.foregroundOpacity live sync ----
+{
+  let initializedCampId: string | null = null;
+  let lastAgentStamp: string | null = null;
+  appStore.subscribe(() => {
+    const campaign = appStore.getState().campaign;
+    if (!campaign) return;
+    const sb = campaign.sceneBackdrop;
+    const stamp = sb?.updatedAt ? `${sb.updatedAt}|${sb.foregroundOpacity ?? ''}` : null;
+    if (initializedCampId !== campaign.id) {
+      initializedCampId = campaign.id;
+      lastAgentStamp = stamp;
+      return;
+    }
+    if (
+      sb &&
+      stamp &&
+      stamp !== lastAgentStamp &&
+      sb.updatedBy?.startsWith('agent:') &&
+      typeof sb.foregroundOpacity === 'number'
+    ) {
+      lastAgentStamp = stamp;
+      appearanceVM.setPreference('foregroundOpacity', sb.foregroundOpacity);
+    } else if (stamp !== lastAgentStamp) {
+      lastAgentStamp = stamp;
+    }
+  });
+}
+
+export function useNoticeSelector<TSelected>(
+  selector: (state: NoticeState) => TSelected,
+  isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
+): TSelected {
+  return useStoreSelector(noticeVM.store, selector, isEqual);
+}
+
+export function useNoticeViewModel(): NoticeViewModel {
+  return noticeVM;
+}
+
 export function useAppSelector<TSelected>(
   selector: (state: AppModelState) => TSelected,
   isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
@@ -55,6 +151,27 @@ export function useAgentWorkbenchSelector<TSelected>(
   isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
 ): TSelected {
   return useStoreSelector(agentWorkbenchVM.store, selector, isEqual);
+}
+
+export const appearanceRepo = createLayeredAppearanceRepository(
+  localAppearanceRepository,
+  createHttpAppearanceRepository(undefined, getApiViewerRole)
+);
+export const appearanceVM: AppearanceViewModel = createAppearanceViewModel({
+  repo: appearanceRepo,
+  appStore,
+  setMobileTab: workspaceVM.setMobileTab,
+});
+
+export function useAppearanceSelector<TSelected>(
+  selector: (state: AppearanceState) => TSelected,
+  isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
+): TSelected {
+  return useStoreSelector(appearanceVM.store, selector, isEqual);
+}
+
+export function useAppearanceViewModel(): AppearanceViewModel {
+  return appearanceVM;
 }
 
 export function useWorkspaceViewModel(): WorkspaceViewModel {
@@ -145,3 +262,25 @@ export {
   type AgentWorkbenchState,
   type AgentWorkbenchViewModel,
 } from './agentWorkbenchViewModel';
+export {
+  MOBILE_TAB_ORDER,
+  PORTRAIT_LAYOUT_QUERY,
+  adaptCopyForLayout,
+  createAppearanceViewModel,
+  resolveEffectiveMotion,
+  type AppearanceState,
+  type AppearanceViewModel,
+  type LayoutMode,
+  type ViewportProbe,
+} from './appearanceViewModel';
+export {
+  createNoticeViewModel,
+  describeApiRequest,
+  humanizeApiError,
+  type ConnectionState,
+  type Notice,
+  type NoticeState,
+  type NoticeTone,
+  type NoticeViewModel,
+} from './noticeViewModel';
+export { IDLE_AI_ACTIVITY, deriveAiActivity, type AiActivitySummary } from './aiActivity';

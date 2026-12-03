@@ -638,6 +638,17 @@ export interface ProjectListItem {
   updatedAt: string;
 }
 
+export interface SceneBackdropConfig {
+  imageUrl: string;
+  assetId?: string;
+  label?: string;
+  imageOpacity?: number;
+  blurPx?: number;
+  foregroundOpacity?: number;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
 export interface CampaignSnapshot {
   id: string;
   title: string;
@@ -665,6 +676,7 @@ export interface CampaignSnapshot {
   maxAutonomousTurns?: number;
   humanControlMode?: PuppetControlMode;
   diceRuleset?: DiceRulesetId;
+  sceneBackdrop?: SceneBackdropConfig | null;
 }
 
 /* ============================================================================

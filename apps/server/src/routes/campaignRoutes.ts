@@ -9,6 +9,7 @@ import {
 } from '../engine/providerProtocol';
 import { jsonResponse } from '../http/responses';
 import { getHumanAgent, type ServerContext } from '../services/context';
+import { applySceneBackdropUpdate, type SceneBackdropPatch } from '../services/sceneBackdrop';
 import { parseViewerRole, projectCampaignForRole } from '../services/visibilityProjection';
 import { PROJECT_SPEC_TEXT } from '../specDoc';
 import type {
@@ -272,6 +273,27 @@ export async function handleCampaignRoutes(
     return jsonResponse({
       campaign: projectCampaignForRole(camp, viewerRole),
       storage: store.getStorageSummary(),
+    });
+  }
+
+  // ---- Scene Backdrop (image from asset library + blur/opacity + foreground transparency) ----
+  if (req.method === 'PATCH' && pathname === '/api/campaign/backdrop') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角无法修改工作台场景背景' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json().catch(() => ({}))) as SceneBackdropPatch;
+    const camp = store.load();
+    const updatedBy = viewerRole === 'human_kp' ? 'human_kp' : 'human_pl';
+    const result = applySceneBackdropUpdate(camp, store, body, updatedBy);
+    if (!result.ok) {
+      return jsonResponse({ error: result.error }, result.status);
+    }
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({
+      campaign: projectCampaignForRole(camp, viewerRole),
+      sceneBackdrop: result.sceneBackdrop,
     });
   }
 

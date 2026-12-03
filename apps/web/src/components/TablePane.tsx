@@ -34,6 +34,8 @@ import {
   useTableViewModel,
   useWorkspaceViewModel,
   type MentionSuggestion,
+  adaptCopyForLayout,
+  useAppearanceSelector,
 } from '../viewmodels';
 import { RichMarkdown } from './RichMarkdown';
 import {
@@ -44,6 +46,7 @@ import {
 
 export const TablePane: React.FC = () => {
   const tableVM = useTableViewModel();
+  const layoutMode = useAppearanceSelector((s) => s.layoutMode);
   const canvasVM = useCanvasViewModel();
   const workspaceVM = useWorkspaceViewModel();
   const state = useAppSelector((s) => ({
@@ -62,6 +65,7 @@ export const TablePane: React.FC = () => {
   const [groupName, setGroupName] = useState('');
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
   const [diceBarOpen, setDiceBarOpen] = useState(false);
+  const [diceSubmitting, setDiceSubmitting] = useState(false);
   const [diceActionMode, setDiceActionMode] = useState<'request' | 'roll'>(
     state.userRole === 'human_kp' ? 'request' : 'roll'
   );
@@ -434,7 +438,12 @@ export const TablePane: React.FC = () => {
       return;
     }
     const attached = pendingImages.length > 0 ? [...pendingImages] : undefined;
-    void tableVM.sendMessage(trimmed, currentChannel.id, undefined, attached);
+    void tableVM.sendMessage(trimmed, currentChannel.id, undefined, attached).then((delivered) => {
+      if (delivered) return;
+      // Never reached the server: give the player their words back instead of losing them.
+      setDraft((cur) => (cur.trim() ? cur : trimmed));
+      if (attached) setPendingImages((cur) => (cur.length > 0 ? cur : attached));
+    });
     setDraft('');
     setPendingImages([]);
     setUploadError(null);
@@ -890,7 +899,7 @@ export const TablePane: React.FC = () => {
                                 },
                               })
                             }
-                            title="将本条聊天消息作为结构化事件推往右侧当前自定义画布"
+                            title="将本条聊天消息作为结构化事件推往当前自定义画布"
                           >
                             <LayoutGrid size={12} />
                             推往画布
@@ -1416,17 +1425,9 @@ export const TablePane: React.FC = () => {
           )}
 
         {diceBarOpen && currentChannel && (
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-              paddingBottom: 8,
-              borderBottom: '1px solid var(--border-subtle)',
-            }}
-          >
+          <div className="dice-bar">
             {userRole === 'human_kp' && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <div className="dice-bar-row">
                 <div className="segmented" role="group" aria-label="KP 骰娘动作模式">
                   <button
                     type="button"
@@ -1467,17 +1468,10 @@ export const TablePane: React.FC = () => {
               </div>
             )}
 
-            <div
-              style={{
-                display: 'flex',
-                gap: 6,
-                flexWrap: 'wrap',
-                alignItems: 'center',
-              }}
-            >
+            <div className="dice-bar-row">
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 92, flex: 'none' }}
+                className="composer-textarea dice-bar-input"
+                style={{ width: 92 }}
                 value={diceExpr}
                 onChange={(e) => setDiceExpr(e.target.value)}
                 placeholder="1d100"
@@ -1485,8 +1479,8 @@ export const TablePane: React.FC = () => {
                 title="支持 1d100 / 1d100b1 / 1d100p1 / 1d20 / 2d20kh1 等"
               />
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 92, flex: 'none' }}
+                className="composer-textarea dice-bar-input"
+                style={{ width: 92 }}
                 value={diceSkill}
                 onChange={(e) => {
                   const nextSkill = e.target.value;
@@ -1500,8 +1494,8 @@ export const TablePane: React.FC = () => {
                 aria-label="技能名称"
               />
               <select
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 88, flex: 'none', padding: '0 6px' }}
+                className="composer-textarea dice-bar-select"
+                style={{ width: 102 }}
                 value={diceDirection}
                 onChange={(e) =>
                   setDiceDirection(e.target.value as 'auto' | 'lte' | 'gte' | 'raw')
@@ -1517,8 +1511,8 @@ export const TablePane: React.FC = () => {
               {diceDirection !== 'raw' && (
                 <>
                   <input
-                    className="composer-textarea"
-                    style={{ minHeight: 32, width: 64, flex: 'none' }}
+                    className="composer-textarea dice-bar-input"
+                    style={{ width: 68 }}
                     type="number"
                     value={diceTarget}
                     onChange={(e) => setDiceTarget(Number(e.target.value))}
@@ -1526,8 +1520,8 @@ export const TablePane: React.FC = () => {
                     title="检定阈值 / DC（设为 0 则为纯点数；多选角色时若卡面已有该技能则优先自动读取）"
                   />
                   <select
-                    className="composer-textarea"
-                    style={{ minHeight: 32, width: 86, flex: 'none', padding: '0 6px' }}
+                    className="composer-textarea dice-bar-select"
+                    style={{ width: 102 }}
                     value={diceDifficulty}
                     onChange={(e) => setDiceDifficulty(e.target.value as DiceDifficulty)}
                     aria-label="检定难度要求"
@@ -1540,8 +1534,8 @@ export const TablePane: React.FC = () => {
                 </>
               )}
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 64, flex: 'none' }}
+                className="composer-textarea dice-bar-input"
+                style={{ width: 68 }}
                 type="number"
                 value={diceModVal}
                 onChange={(e) => setDiceModVal(Number(e.target.value))}
@@ -1551,8 +1545,8 @@ export const TablePane: React.FC = () => {
               />
               {diceModVal !== 0 && (
                 <input
-                  className="composer-textarea"
-                  style={{ minHeight: 32, width: 92, flex: 'none' }}
+                  className="composer-textarea dice-bar-input"
+                  style={{ width: 92 }}
                   value={diceModLabel}
                   onChange={(e) => setDiceModLabel(e.target.value)}
                   placeholder="修正来源"
@@ -1560,22 +1554,13 @@ export const TablePane: React.FC = () => {
                 />
               )}
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, minWidth: 110, flex: 1 }}
+                className="composer-textarea dice-bar-reason"
                 value={diceReason}
                 onChange={(e) => setDiceReason(e.target.value)}
                 placeholder="检定事由（选填）"
                 aria-label="检定事由"
               />
-              <label
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  fontSize: 'var(--text-sm)',
-                  color: 'var(--text-muted)',
-                }}
-              >
+              <label className="dice-bar-secret">
                 <input
                   type="checkbox"
                   checked={diceSecret}
@@ -1586,64 +1571,76 @@ export const TablePane: React.FC = () => {
               <button
                 type="button"
                 className="btn-primary"
+                disabled={diceSubmitting}
+                aria-busy={diceSubmitting}
                 onClick={async () => {
-                  const quickModifiers = buildQuickModifiers();
-                  if (userRole === 'human_kp' && diceActionMode === 'request') {
-                    const actors =
-                      diceSelectedActors.length > 0
-                        ? diceSelectedActors
-                        : [campaign.puppets[0]?.name || '全体调查员'];
-                    await tableVM.requestChecks({
-                      channel: currentChannel.id,
-                      checks: actors.map((actorName) => {
-                        const sheetTarget =
-                          diceDirection === 'raw'
-                            ? null
-                            : diceSelectedActors.length > 1
-                              ? (lookupPuppetTarget(actorName, diceSkill) ?? diceTarget)
-                              : diceTarget;
-                        return {
-                          actorName,
-                          skill: diceSkill.trim() || '检定',
-                          expression: diceExpr.trim() || '1d100',
-                          target: sheetTarget,
-                          ruleDirection: diceDirection,
-                          difficulty: diceDifficulty,
-                          secret: diceSecret,
-                          reason: diceReason.trim() || undefined,
-                          modifiers: quickModifiers,
-                        };
-                      }),
-                    });
-                  } else {
-                    const chosenActor =
-                      userRole === 'human_kp' && diceSelectedActors.length === 1
-                        ? diceSelectedActors[0]
-                        : undefined;
-                    await tableVM.customRoll({
-                      channel: currentChannel.id,
-                      expression: diceExpr,
-                      skill: diceSkill,
-                      target: diceDirection === 'raw' ? null : diceTarget,
-                      ruleDirection: diceDirection,
-                      difficulty: diceDifficulty,
-                      modifiers: quickModifiers,
-                      actorName: chosenActor,
-                      reason: diceReason.trim() || undefined,
-                      secret: diceSecret,
-                    });
+                  if (diceSubmitting) return;
+                  setDiceSubmitting(true);
+                  try {
+                    const quickModifiers = buildQuickModifiers();
+                    if (userRole === 'human_kp' && diceActionMode === 'request') {
+                      const actors =
+                        diceSelectedActors.length > 0
+                          ? diceSelectedActors
+                          : [campaign.puppets[0]?.name || '全体调查员'];
+                      await tableVM.requestChecks({
+                        channel: currentChannel.id,
+                        checks: actors.map((actorName) => {
+                          const sheetTarget =
+                            diceDirection === 'raw'
+                              ? null
+                              : diceSelectedActors.length > 1
+                                ? (lookupPuppetTarget(actorName, diceSkill) ?? diceTarget)
+                                : diceTarget;
+                          return {
+                            actorName,
+                            skill: diceSkill.trim() || '检定',
+                            expression: diceExpr.trim() || '1d100',
+                            target: sheetTarget,
+                            ruleDirection: diceDirection,
+                            difficulty: diceDifficulty,
+                            secret: diceSecret,
+                            reason: diceReason.trim() || undefined,
+                            modifiers: quickModifiers,
+                          };
+                        }),
+                      });
+                    } else {
+                      const chosenActor =
+                        userRole === 'human_kp' && diceSelectedActors.length === 1
+                          ? diceSelectedActors[0]
+                          : undefined;
+                      await tableVM.customRoll({
+                        channel: currentChannel.id,
+                        expression: diceExpr,
+                        skill: diceSkill,
+                        target: diceDirection === 'raw' ? null : diceTarget,
+                        ruleDirection: diceDirection,
+                        difficulty: diceDifficulty,
+                        modifiers: quickModifiers,
+                        actorName: chosenActor,
+                        reason: diceReason.trim() || undefined,
+                        secret: diceSecret,
+                      });
+                    }
+                    setDiceReason('');
+                    setDiceModVal(0);
+                    setDiceModLabel('');
+                    setDiceBarOpen(false);
+                  } catch {
+                    // 失败提示由通知中心统一展示；面板保持打开，参数不丢。
+                  } finally {
+                    setDiceSubmitting(false);
                   }
-                  setDiceReason('');
-                  setDiceModVal(0);
-                  setDiceModLabel('');
-                  setDiceBarOpen(false);
                 }}
               >
-                {userRole === 'human_kp' && diceActionMode === 'request'
-                  ? diceSelectedActors.length > 1
-                    ? `并行发起 ${diceSelectedActors.length} 张检定卡`
-                    : '发起待检定卡'
-                  : '召唤骰娘掷骰'}
+                {diceSubmitting
+                  ? '骰娘掷骰中…'
+                  : userRole === 'human_kp' && diceActionMode === 'request'
+                    ? diceSelectedActors.length > 1
+                      ? `并行发起 ${diceSelectedActors.length} 张检定卡`
+                      : '发起待检定卡'
+                    : '召唤骰娘掷骰'}
               </button>
             </div>
           </div>
@@ -1786,7 +1783,7 @@ export const TablePane: React.FC = () => {
               onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
               onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
               onKeyDown={handleKeyDown}
-              placeholder={composerPlaceholder}
+              placeholder={adaptCopyForLayout(composerPlaceholder, layoutMode)}
               aria-label="玩家聊天室输入框"
             />
             <button
@@ -1966,7 +1963,7 @@ export const TablePane: React.FC = () => {
                         setSettingMapBg(false);
                       }
                     }}
-                    title="将此图片设为地图底图，并自动挂载/切换到右侧「探索地图」标签页"
+                    title="将此图片设为地图底图，并自动挂载/切换到画布「探索地图」标签页"
                   >
                     <MapIcon size={13} />
                     {settingMapBg ? '挂载中...' : '设为地图底图'}

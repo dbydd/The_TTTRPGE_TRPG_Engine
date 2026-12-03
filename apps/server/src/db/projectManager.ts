@@ -29,6 +29,7 @@ import type {
   QuestCard,
   RuleClause,
   SandboxWidgetSpec,
+  SceneBackdropConfig,
   StageEntry,
   TableMessage,
 } from '../types';
@@ -525,7 +526,7 @@ export function buildTemplateCampaign(options: InitCampaignOptions): CampaignSna
         triggeredLoreIds: ['lore-world-1'],
         activeSwipe: 0,
         swipes: [
-          `夜色微凉，故事在「${loc}」正式开启。你可以先在右侧玩家聊天室与队友或 KP 交流，或者直接在下方给你的角色下达第一条导演指令。`,
+          `夜色微凉，故事在「${loc}」正式开启。你可以先在玩家聊天室与队友或 KP 交流，或者直接在下方给你的角色下达第一条导演指令。`,
         ],
       },
     ],
@@ -971,6 +972,7 @@ export class ProjectStore {
       maxAutonomousTurns?: number;
       humanControlMode?: CampaignSnapshot['humanControlMode'];
       diceRuleset?: CampaignSnapshot['diceRuleset'];
+      sceneBackdrop?: SceneBackdropConfig | null;
       puppetOrder?: string[];
       agentOrder?: string[];
       widgetOrder?: string[];
@@ -1172,6 +1174,7 @@ export class ProjectStore {
         meta.diceRuleset === 'graded_8tier'
           ? meta.diceRuleset
           : 'graded_8tier',
+      ...(meta.sceneBackdrop ? { sceneBackdrop: meta.sceneBackdrop } : {}),
     };
     if (!fs.existsSync(path.join(this.projectDir, SYSTEM_MD_REL))) {
       ensureCampaignContextFiles(this.projectDir, loaded);
@@ -1205,6 +1208,7 @@ export class ProjectStore {
       maxAutonomousTurns: snapshot.maxAutonomousTurns ?? 3,
       humanControlMode: snapshot.humanControlMode ?? 'director',
       diceRuleset: snapshot.diceRuleset ?? 'graded_8tier',
+      sceneBackdrop: snapshot.sceneBackdrop ?? null,
       puppetOrder: snapshot.puppets.map((p) => p.id),
       agentOrder: snapshot.agents.map((a) => a.id),
       widgetOrder: snapshot.widgets.map((w) => w.id),

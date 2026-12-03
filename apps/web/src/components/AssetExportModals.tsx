@@ -7,7 +7,7 @@ import type {
   PiAgentProfile,
   PuppetCard,
 } from '../types/trpg';
-import { useManagementViewModel } from '../viewmodels';
+import { useManagementViewModel, useWorkspaceViewModel } from '../viewmodels';
 
 interface AssetLibraryModalProps {
   assets: AssetItem[];
@@ -55,6 +55,7 @@ export const AssetLibraryModal: React.FC<AssetLibraryModalProps> = ({
   onBindAssetToPlayer,
   onClose,
 }) => {
+  const workspaceVM = useWorkspaceViewModel();
   const [filter, setFilter] = useState<'all' | AssetCategory>('all');
   const [uploadName, setUploadName] = useState('');
   const [uploadCategory, setUploadCategory] = useState<AssetCategory>('outfit');
@@ -280,6 +281,19 @@ export const AssetLibraryModal: React.FC<AssetLibraryModalProps> = ({
                         </button>
                       </>
                     )}
+                    <button
+                      type="button"
+                      className="btn-text"
+                      onClick={async () => {
+                        await workspaceVM.updateSceneBackdrop({
+                          assetId: asset.id,
+                          label: asset.name,
+                        });
+                        setBusyMsg(`已设为工作台背景：${asset.name}`);
+                      }}
+                    >
+                      设为背景
+                    </button>
                   </div>
                 </div>
               );

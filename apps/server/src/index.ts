@@ -10,7 +10,8 @@ import { handleCampaignRoutes } from './routes/campaignRoutes';
 import { handleEntityRoutes } from './routes/entityRoutes';
 import { handleStageRoutes } from './routes/stageRoutes';
 import { handleTableRoutes } from './routes/tableRoutes';
-import type { ServerContext } from './services/context';
+import { nowLabel, type ServerContext } from './services/context';
+import { createTurnQueue } from './services/turnQueue';
 import { CampaignDirectorService } from './services/campaignDirectorService';
 import { DiceMaidenService } from './services/diceMaidenService';
 import { ModelCatalogService } from './services/modelCatalogService';
@@ -274,6 +275,38 @@ const table = new TableOrchestrator({
 const modelCatalog = new ModelCatalogService();
 const piObservatory = new PiObservatoryService({ projects, piHub });
 
+const turns = createTurnQueue((campaignId, label, error) => {
+  console.error(`[turn-queue] ${label} failed for ${campaignId}:`, error);
+  try {
+    const store = projects.getStore();
+    const camp = store.load();
+    const channel = camp.channels.find((c) => c.kind === 'main') || camp.channels[0];
+    if (!channel) return;
+    for (const ag of camp.agents) {
+      if (ag.activityState && ag.activityState !== 'idle') {
+        ag.activityState = 'idle';
+        ag.activityChannelId = undefined;
+        ag.activitySteps = undefined;
+      }
+    }
+    camp.tableMessages.push({
+      id: `ooc-bg-err-${Date.now()}`,
+      channel: channel.id,
+      authorId: 'system',
+      authorName: '系统',
+      authorKind: 'system',
+      timestamp: nowLabel(),
+      isWhisper: false,
+      body: `【后台回合异常】${label}没有完成：${String((error as Error)?.message || error).slice(0, 200)}`,
+      failed: true,
+    });
+    store.save(camp);
+    realtime.broadcastCampaign(camp);
+  } catch (reportError) {
+    console.error('[turn-queue] failed to report error:', reportError);
+  }
+});
+
 const ctx: ServerContext = {
   projects,
   realtime,
@@ -287,6 +320,7 @@ const ctx: ServerContext = {
   table,
   modelCatalog,
   piObservatory,
+  turns,
   paths: {
     repoRoot: REPO_ROOT,
     builtinStickersDir: BUILTIN_STICKERS_DIR,

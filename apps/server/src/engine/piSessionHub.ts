@@ -26,6 +26,7 @@ import type {
   CreatePendingChecksParams,
   PendingCheckSpec,
 } from '../services/diceMaidenService';
+import { applySceneBackdropUpdate } from '../services/sceneBackdrop';
 import type {
   AgentLiveTraceEvent,
   AgentPiMcpServerDiagnostic,
@@ -255,6 +256,19 @@ interface ManagedSession {
 }
 
 const PRONOUN_NAMES = new Set(['你', '我', '您', 'you', 'me', 'user']);
+
+/** 调用了这些工具即视为本轮已对点名做出可见回应（桌边、舞台、骰子、画布或频道变化）。 */
+const VISIBLE_OUTPUT_TOOLS = new Set([
+  'post_table_message',
+  'kp_narrate',
+  'direct_puppet',
+  'kp_dice',
+  'resolve_pending_check',
+  'dispatch_widget_event',
+  'set_scene_backdrop',
+  'create_channel',
+  'kp_checkpoint',
+]);
 
 export function formatAgentLabelForAi(
   agent: Pick<PiAgentProfile, 'id' | 'name' | 'kind' | 'boundPuppetName'>,
@@ -1263,6 +1277,97 @@ export class PiSessionHub {
               string,
               unknown
             >,
+          };
+        },
+      }),
+
+      defineTool({
+        name: 'set_scene_backdrop',
+        label: '修改工作台背景图片与前景透明度',
+        description:
+          '【共享场景视觉】浏览或切换前端工作台的背景图片（支持从本团素材库 assets.json 按 assetId 挑选、传入 assets/uploads/ 下的本地图片，或清除背景图片），并可调整背景亮度、柔和模糊度以及前景毛玻璃面板透明度（foregroundOpacity）。',
+        promptSnippet:
+          'set_scene_backdrop: 浏览素材库并将图片设为工作台背景，或调整前景毛玻璃透明度(foregroundOpacity)/模糊度',
+        parameters: Type.Object({
+          listAssets: Type.Optional(
+            Type.Boolean({
+              description: '为 true 时仅返回当前素材库可用图片列表与当前背景状态，方便你挑选 assetId/imageUrl',
+            })
+          ),
+          assetId: Type.Optional(
+            Type.String({ description: '从素材库中选择指定素材的 id（优先于 imageUrl）' })
+          ),
+          imageUrl: Type.Optional(
+            Type.String({
+              description: '图片路径或 URL（如 assets/uploads/dock.png、/assets/uploads/dock.png 或 https://...）',
+            })
+          ),
+          label: Type.Optional(
+            Type.String({ description: '可选：显示在外观面板里的场景背景名称，如「雾夜旧码头」' })
+          ),
+          imageOpacity: Type.Optional(
+            Type.Number({ description: '背景图片亮度/可见度，0.15~1.0（默认 0.78）' })
+          ),
+          blurPx: Type.Optional(
+            Type.Number({ description: '背景图片柔焦模糊度，0~24 像素（默认 2，0 为完全清晰）' })
+          ),
+          foregroundOpacity: Type.Optional(
+            Type.Number({
+              description: '前景毛玻璃面板不透明度，0.12~0.95（越小越透明，越能透出背后背景图）',
+            })
+          ),
+          clear: Type.Optional(
+            Type.Boolean({ description: '为 true 时清除当前背景图片，恢复纯氛围底色' })
+          ),
+        }),
+        execute: async (_id, params) => {
+          const store = host.getStore(projectId);
+          if (params.listAssets) {
+            const camp = host.loadCampaign(projectId);
+            const added = store.syncUploadedImagesToAssets(camp, { sourceLabel: agent.name });
+            if (added.length > 0) {
+              host.saveCampaign(projectId, camp);
+              host.broadcastCampaign(camp);
+            }
+            const lines = camp.assets.map(
+              (a) => `- id="${a.id}" | 分类=${a.category} | 名称=「${a.name}」 | url=${a.url}`
+            );
+            const cur = camp.sceneBackdrop
+              ? `当前背景：${camp.sceneBackdrop.imageUrl || '(无图片)'}（名称=${camp.sceneBackdrop.label || '-'}，背景亮度=${camp.sceneBackdrop.imageOpacity ?? 0.78}，模糊=${camp.sceneBackdrop.blurPx ?? 2}px，前景透明度=${camp.sceneBackdrop.foregroundOpacity ?? '跟随用户'}）`
+              : '当前未设置图片背景。';
+            recordTrace('set_scene_backdrop', `查看素材库（${camp.assets.length} 项）`);
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `${cur}\n素材库共 ${camp.assets.length} 项：\n${lines.join('\n') || '(空，可先用生图工具保存图片到 assets/uploads/)'}`,
+                },
+              ],
+              details: {
+                assetCount: camp.assets.length,
+                sceneBackdrop: camp.sceneBackdrop ?? null,
+              } as Record<string, unknown>,
+            };
+          }
+
+          const outcome = withCamp((camp, st) =>
+            applySceneBackdropUpdate(camp, st, params, `agent:${agent.id}`)
+          );
+          if (!outcome.ok) {
+            return {
+              content: [{ type: 'text', text: `设置工作台背景失败：${outcome.error}` }],
+              details: { ok: false, error: outcome.error } as Record<string, unknown>,
+            };
+          }
+
+          const sb = outcome.sceneBackdrop;
+          const summary = !sb || !sb.imageUrl
+            ? `已清除工作台背景图${sb?.foregroundOpacity !== undefined ? `，前景透明度设为 ${Math.round(sb.foregroundOpacity * 100)}%` : ''}`
+            : `已将背景设为「${sb.label || sb.imageUrl}」（亮度 ${Math.round((sb.imageOpacity ?? 0.78) * 100)}%，模糊 ${sb.blurPx ?? 2}px${sb.foregroundOpacity !== undefined ? `，前景不透明度 ${Math.round(sb.foregroundOpacity * 100)}%` : ''}）`;
+          recordTrace('set_scene_backdrop', summary);
+          return {
+            content: [{ type: 'text', text: summary }],
+            details: { ok: true, sceneBackdrop: sb } as Record<string, unknown>,
           };
         },
       }),
@@ -3556,6 +3661,50 @@ export class PiSessionHub {
           managed.currentRunPostedMessageIds.push(msgId);
           await this.injectTableMessageToPeers(projectId, msg, { triggerTurn: false });
         }
+      }
+    }
+
+    // 点名却「什么都没发生」：没有发言、没有纯文本、也没调用任何会产生可见结果的工具。
+    // 常见于免费模型空回复，或只读了历史就结束。以前玩家只能看着沉默，这里补一张可重试的失败卡。
+    if (
+      forcePostIfUnposted &&
+      managed.currentRunPostedMessageIds.length === 0 &&
+      !res.lastAssistantText &&
+      !managed.currentRunCalledTools.some((t) => VISIBLE_OUTPUT_TOOLS.has(t))
+    ) {
+      const camp = this.host.loadCampaign(projectId);
+      const ag = camp.agents.find((a) => a.id === agentId);
+      const ch = camp.channels.find((c) => c.id === channelId) || camp.channels[0];
+      if (ag && ch) {
+        const msgId = `ooc-silent-${Date.now()}`;
+        camp.tableMessages.push({
+          id: msgId,
+          channel: ch.id,
+          authorId: ag.id,
+          authorName: ag.name,
+          authorAvatarUrl: ag.avatarUrl,
+          authorKind: ag.kind === 'kp' ? 'kp' : 'ai_pl',
+          roleHint: ag.kind === 'kp' ? '主持人' : `控 ${ag.boundPuppetName}`,
+          timestamp: nowTime(),
+          isWhisper: ch.kind !== 'main',
+          body: `【本轮没有产出回复】${ag.name} 结束了思考，但模型没有返回任何可见内容（常见于免费模型空回复或上游限流）。可点下方「手动重试」，或在「项目设置」换一个模型。`,
+          toolTrace: [
+            {
+              tool: 'pi_session_empty',
+              summary: managed.currentRunCalledTools.length
+                ? `仅调用了 ${managed.currentRunCalledTools.slice(0, 4).join('、')}`
+                : '未调用任何工具，也没有文本输出',
+            },
+          ],
+          failed: true,
+          retryContext: {
+            promptText: managed.currentRunPromptText,
+            responderId: ag.id,
+          },
+        });
+        this.host.saveCampaign(projectId, camp);
+        this.host.broadcastCampaign(camp);
+        managed.currentRunPostedMessageIds.push(msgId);
       }
     }
 

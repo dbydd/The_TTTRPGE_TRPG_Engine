@@ -37,6 +37,7 @@ import {
   nowLabel,
   type ServerContext,
 } from '../services/context';
+import { bindAgentToPuppet, UNBOUND_PUPPET_NAME } from '../services/puppetBinding';
 import { parseViewerRole, projectCampaignForRole } from '../services/visibilityProjection';
 import type {
   AgentExportBundle,
@@ -82,22 +83,21 @@ export async function handleEntityRoutes(
       avatarUrl?: string;
     };
     const camp = store.load();
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!name) return jsonResponse({ error: '请填写玩家昵称' }, 400);
     const id = `pl-${Date.now().toString(36)}`;
-    const boundPuppet = camp.puppets.find((p) => p.id === body.boundPuppetId);
     const newAgent: PiAgentProfile = {
       id,
-      name: body.name.trim() || '新玩家',
+      name,
       kind: 'ai_pl',
-      avatarUrl:
-        body.avatarUrl ||
-        camp.assets[0]?.url ||
-        buildDefaultAvatarSvg(body.name?.trim() || 'AI', '#57bc85'),
+      // 不再回落到 camp.assets[0]：那往往是场景图或地图，不适合作玩家头像。
+      avatarUrl: body.avatarUrl || buildDefaultAvatarSvg(name, '#57bc85'),
       bio: body.archetype || '新加入本局的自主 AI 玩家。',
       titleBadge: body.titleBadge?.trim() || '新晋玩家',
       accentColor: '#57bc85',
       diceColor: '松针绿',
-      boundPuppetId: boundPuppet?.id || '',
-      boundPuppetName: boundPuppet?.name || '暂未绑定人偶',
+      boundPuppetId: '',
+      boundPuppetName: UNBOUND_PUPPET_NAME,
       archetype: body.archetype?.trim() || '自由探索型玩家',
       model: `openai_live · ${camp.modelConfig.agentModel}`,
       llmConfig: {
@@ -116,10 +116,15 @@ export async function handleEntityRoutes(
       workspaceFiles: [
         {
           path: 'workspace/notes.md',
-          content: `# ${body.name.trim() || '新玩家'} 的私有笔记\n- 刚加入跑团项目《${camp.title}》。`,
+          content: `# ${name} 的私有笔记\n- 刚加入跑团项目《${camp.title}》。`,
         },
       ],
     };
+    if (body.boundPuppetId) {
+      const bound = bindAgentToPuppet(camp, newAgent, body.boundPuppetId);
+      if (!bound.ok) return jsonResponse({ error: bound.error }, bound.status);
+      for (const releasedId of bound.releasedAgentIds) ctx.piHub.disposeAgent(camp.id, releasedId);
+    }
     camp.agents.push(newAgent);
     // Automatically add new player into main channel
     const mainCh = camp.channels.find((c) => c.kind === 'main');
@@ -143,17 +148,16 @@ export async function handleEntityRoutes(
       avatarUrl?: string;
     };
     const camp = store.load();
+    const puppetName = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!puppetName) return jsonResponse({ error: '请填写角色名' }, 400);
     const id = `puppet-${Date.now().toString(36)}`;
     const owner = camp.agents.find((a) => a.id === body.ownerPlayerId) || getKpAgent(camp);
-    const avatar =
-      body.avatarUrl ||
-      camp.assets[0]?.url ||
-      buildDefaultAvatarSvg(body.name?.trim() || 'PC', '#44b5ad');
+    const avatar = body.avatarUrl || buildDefaultAvatarSvg(puppetName, '#44b5ad');
     const defaultOutfitId = `outfit-${id}-default`;
 
     const newPuppet: PuppetCard = {
       id,
-      name: body.name.trim() || '新角色',
+      name: puppetName,
       roleType: body.roleType || 'npc',
       ownerPlayerId: owner?.id || 'kp-core',
       ownerDisplayName: owner?.name || 'KP',
@@ -194,6 +198,10 @@ export async function handleEntityRoutes(
       },
     };
     camp.puppets.push(newPuppet);
+    // 归属给一名尚无角色的玩家时，顺手建立双向绑定，免得桌边仍显示「暂未绑定人偶」。
+    if (owner && owner.kind !== 'kp' && !owner.boundPuppetId) {
+      bindAgentToPuppet(camp, owner, newPuppet.id);
+    }
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
     return jsonResponse({ puppet: newPuppet, campaign: projectCampaignForRole(camp, viewerRole) });
@@ -313,9 +321,9 @@ export async function handleEntityRoutes(
       agent.mcpServers = body.mcpServers;
     }
     if (typeof body.boundPuppetId === 'string') {
-      agent.boundPuppetId = body.boundPuppetId;
-      const p = camp.puppets.find((x) => x.id === body.boundPuppetId);
-      agent.boundPuppetName = p ? p.name : '未绑定';
+      const bound = bindAgentToPuppet(camp, agent, body.boundPuppetId);
+      if (!bound.ok) return jsonResponse({ error: bound.error }, bound.status);
+      for (const releasedId of bound.releasedAgentIds) ctx.piHub.disposeAgent(camp.id, releasedId);
     }
     store.save(camp);
     ctx.piHub.disposeAgent(camp.id, agentId);

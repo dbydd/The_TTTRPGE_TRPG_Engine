@@ -2,6 +2,23 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Copy, FolderOpen, Link2, Plus, RefreshCw, Settings2, Upload, X } from 'lucide-react';
 import type { PiAgentProfile, PuppetCard, SharedAgentSummary } from '../types/trpg';
 
+const AGENT_MODE_LABEL: Record<string, string> = {
+  // 单个 Agent 的 demo 模式实际按项目全局选路执行，因此显示为「跟随全局」。
+  demo: '跟随全局',
+  openai_live: '在线',
+  pi_cli_live: 'Pi CLI',
+};
+
+/** 人类可读的模型标签；未单独指定模型时显示「跟随默认」而不是空括号。 */
+function describeAgentModel(ag: PiAgentProfile): string {
+  if (ag.kind === 'human_pl') return '人类直控';
+  const rawMode = ag.llmConfig?.mode;
+  const mode = (rawMode && AGENT_MODE_LABEL[rawMode]) || rawMode || '未知';
+  const model = ag.llmConfig?.model?.trim();
+  if (model) return `${mode} · ${model}`;
+  return rawMode === 'demo' ? '跟随全局设置' : `${mode} · 跟随默认模型`;
+}
+
 interface CastRosterModalProps {
   agents: PiAgentProfile[];
   puppets: PuppetCard[];
@@ -135,10 +152,7 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                           {ag.name} · {ag.titleBadge}
                         </div>
                         <div className="stage-speaker-meta">
-                          控「{ag.boundPuppetName}」 · 模型：
-                          {ag.kind === 'human_pl'
-                            ? '人类直控'
-                            : `${ag.llmConfig.mode} (${ag.llmConfig.model})`}
+                          控「{ag.boundPuppetName}」 · 模型：{describeAgentModel(ag)}
                           {ag.kind !== 'human_pl' && ag.allowSelfEdit ? ' · 允许自改' : ''}
                           {ag.sharedRef?.sharedId ? ` · 共享引用(${ag.sharedRef.sharedId})` : ''}
                         </div>
@@ -184,11 +198,16 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                     onChange={(e) => setNewPlPuppetId(e.target.value)}
                   >
                     <option value="">暂不绑定人偶</option>
-                    {puppets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        绑定人偶：{p.name}
-                      </option>
-                    ))}
+                    {puppets.map((p) => {
+                      const holder = agents.find((a) => a.kind !== 'kp' && a.boundPuppetId === p.id);
+                      const heldByHuman = holder?.kind === 'human_pl';
+                      return (
+                        <option key={p.id} value={p.id} disabled={heldByHuman}>
+                          绑定人偶：{p.name}
+                          {holder ? `（${heldByHuman ? '真人' : ''}${holder.name} 操控中${heldByHuman ? '' : '，将改绑'}）` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                   <button
                     type="button"
@@ -204,6 +223,7 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                         });
                         setNewPlName('');
                         setNewPlStyle('');
+                        setNewPlPuppetId('');
                       } finally {
                         setBusy(false);
                       }

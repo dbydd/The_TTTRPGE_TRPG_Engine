@@ -102,7 +102,9 @@ export function deriveStageViewState(
           : `托演已开启：主桌戏内发言会同步驱动「${myPuppetName}」，留空点右侧也可直接唤醒 TA 自主接戏...`;
 
   const actingAgents = agents.filter((a) => a.activityState === 'acting');
-  const sceneBannerUrl = state.campaign?.assets.find((a) => a.category === 'scene_bg')?.url;
+  const sceneBannerUrl =
+    state.campaign?.sceneBackdrop?.imageUrl ||
+    state.campaign?.assets.find((a) => a.category === 'scene_bg')?.url;
 
   return {
     myBoundPuppetId,
