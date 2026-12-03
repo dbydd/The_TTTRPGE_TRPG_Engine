@@ -1912,7 +1912,8 @@
    -------------------------------------------------------------------------- */
 .lg-notice-stack {
   position: fixed;
-  top: calc(var(--topbar-h) + var(--shell-gap) * 2);
+  /* 桌面端贴右下角：常驻的断线提示不再遮住画布标题栏的按钮。 */
+  bottom: calc(var(--shell-gap) * 2 + 8px);
   right: calc(var(--shell-gap) + 4px);
   z-index: 1300;
   display: flex;
@@ -1925,6 +1926,7 @@
 
 .app-shell[data-layout='portrait'] .lg-notice-stack {
   top: calc(env(safe-area-inset-top, 0px) + var(--mobile-topbar-h) + 18px);
+  bottom: auto;
   right: 50%;
   transform: translateX(50%);
   align-items: stretch;
@@ -2080,9 +2082,13 @@
 
 @keyframes lgNoticeIn {
   from {
-    transform: translateY(-14px) scale(0.94);
+    transform: translateY(var(--lg-notice-enter-y, 14px)) scale(0.94);
     opacity: 0;
   }
+}
+
+.app-shell[data-layout='portrait'] .lg-notice-stack {
+  --lg-notice-enter-y: -14px;
 }
 
 @keyframes lgNoticeTimer {
