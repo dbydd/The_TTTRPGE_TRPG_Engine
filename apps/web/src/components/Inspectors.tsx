@@ -24,15 +24,11 @@ function protocolPillLabel(api?: ModelApiProtocol): string {
 
 interface ProtocolKnobsEditorProps {
   knobs: LLMProtocolKnobs;
-  defaultMaxTokens: number;
-  defaultHistoryCount: number;
   onChange: (patch: Partial<LLMProtocolKnobs>) => void;
 }
 
 const ProtocolKnobsEditor: React.FC<ProtocolKnobsEditorProps> = ({
   knobs,
-  defaultMaxTokens,
-  defaultHistoryCount,
   onChange,
 }) => {
   let jsonError = '';
@@ -50,19 +46,18 @@ const ProtocolKnobsEditor: React.FC<ProtocolKnobsEditorProps> = ({
   return (
     <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border-subtle)' }}>
       <h4 className="inspector-label" style={{ marginBottom: 8 }}>
-        上下文窗口、采样参数与协议特定旋钮（后端不支持某扩展字段时自动兼容降级）
+        上下文窗口、采样参数与协议特定旋钮（留空一律沿用上游模型默认配置，不预设 token 或窗口限制）
       </h4>
       <div className="profile-fields">
         <div className="field-group">
-          <label className="field-label">单次输出上限 (max_tokens，0=不限)</label>
+          <label className="field-label">单次输出上限 (max_tokens，留空=上游默认)</label>
           <input
             className="composer-textarea tabular"
             style={{ minHeight: 36 }}
             type="number"
             min={0}
-            max={1000000}
             step={1024}
-            placeholder={`默认 ${defaultMaxTokens}（填 0 不传限制）`}
+            placeholder="留空沿用上游模型默认（不传限制）"
             value={knobs.maxTokens ?? ''}
             onChange={(e) =>
               onChange({ maxTokens: e.target.value !== '' ? Number(e.target.value) : undefined })
@@ -70,15 +65,14 @@ const ProtocolKnobsEditor: React.FC<ProtocolKnobsEditorProps> = ({
           />
         </div>
         <div className="field-group">
-          <label className="field-label">覆盖上下文历史条数（0=全量历史）</label>
+          <label className="field-label">覆盖上下文历史条数（留空=不限制）</label>
           <input
             className="composer-textarea tabular"
             style={{ minHeight: 36 }}
             type="number"
             min={0}
-            max={500}
             step={1}
-            placeholder={`默认最近 ${defaultHistoryCount} 条`}
+            placeholder="留空不限制（由上游模型窗口托管）"
             value={knobs.contextWindowMessages ?? ''}
             onChange={(e) =>
               onChange({
@@ -88,15 +82,14 @@ const ProtocolKnobsEditor: React.FC<ProtocolKnobsEditorProps> = ({
           />
         </div>
         <div className="field-group">
-          <label className="field-label">上下文字符预算 (max_chars)</label>
+          <label className="field-label">上下文字符预算 (max_chars，留空=上游默认)</label>
           <input
             className="composer-textarea tabular"
             style={{ minHeight: 36 }}
             type="number"
             min={1000}
-            max={4000000}
             step={10000}
-            placeholder="留空不裁剪（支持 1M+ 级别上下文）"
+            placeholder="留空沿用上游模型默认窗口，不裁剪"
             value={knobs.contextMaxChars ?? ''}
             onChange={(e) =>
               onChange({ contextMaxChars: e.target.value ? Number(e.target.value) : undefined })
@@ -892,8 +885,6 @@ export const PuppetInspectorModal: React.FC<PuppetInspectorModalProps> = ({
                 </div>
                 <ProtocolKnobsEditor
                   knobs={llm}
-                  defaultMaxTokens={4096}
-                  defaultHistoryCount={20}
                   onChange={(patch) => setLlm({ ...llm, ...patch })}
                 />
                 <div style={{ marginTop: 10 }}>

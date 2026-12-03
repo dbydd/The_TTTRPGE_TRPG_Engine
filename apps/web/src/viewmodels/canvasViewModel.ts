@@ -13,12 +13,16 @@ import type {
   QuestCard,
   RuleClause,
   SandboxWidgetSpec,
+  WidgetEventTarget,
+  WidgetTemplateMeta,
 } from '../types/trpg';
 
 export interface WidgetEventPayload {
   widgetId: string;
   action: string;
+  target?: WidgetEventTarget;
   payload: Record<string, unknown>;
+  requestId?: string;
 }
 
 export interface CanvasViewState {
@@ -199,8 +203,31 @@ export interface CanvasViewModel {
   deleteMapZone: (zoneId: string) => Promise<void>;
   selectWidget: (widgetId: string) => Promise<void>;
   cycleWidget: () => Promise<void>;
+  loadWidgetTemplates: () => Promise<WidgetTemplateMeta[]>;
+  installWidgetTemplate: (
+    templateId: string,
+    options?: { widgetId?: string; title?: string; duplicate?: boolean }
+  ) => Promise<SandboxWidgetSpec | undefined>;
+  createWidget: (payload: {
+    id?: string;
+    title: string;
+    description?: string;
+    html?: string;
+  }) => Promise<SandboxWidgetSpec>;
+  updateWidget: (
+    widgetId: string,
+    patch: { title?: string; description?: string; html?: string }
+  ) => Promise<void>;
+  deleteWidget: (widgetId: string) => Promise<void>;
+  dispatchToWidget: (payload: {
+    targetWidgetId?: string;
+    eventType: string;
+    sourcePane: 'table' | 'stage' | 'agent' | 'host';
+    sourceLabel?: string;
+    payload?: Record<string, unknown>;
+  }) => Promise<void>;
   requestKpWidget: (requirement: string) => Promise<void>;
-  handleWidgetEvent: (payload: WidgetEventPayload) => Promise<void>;
+  handleWidgetEvent: (payload: WidgetEventPayload) => Promise<boolean>;
 }
 
 export function createCanvasViewModel(
@@ -327,12 +354,19 @@ export function createCanvasViewModel(
   const selectWidget = async (widgetId: string): Promise<void> => {
     store.setState((prev) =>
       prev.campaign
-        ? { ...prev, campaign: { ...prev.campaign, activeWidgetId: widgetId } }
-        : prev
+        ? {
+            ...prev,
+            canvasTab: widgetId,
+            campaign: { ...prev.campaign, activeWidgetId: widgetId },
+          }
+        : { ...prev, canvasTab: widgetId }
     );
     try {
       const res = await repo.selectWidget(widgetId);
-      store.setState({ campaign: res.campaign });
+      store.setState({
+        campaign: res.campaign,
+        canvasTab: res.campaign.activeWidgetId || widgetId,
+      });
     } catch {
       // Keep optimistic selection if offline; next sync will reconcile
     }
@@ -340,15 +374,71 @@ export function createCanvasViewModel(
 
   const cycleWidget = async (): Promise<void> => {
     const res = await repo.cycleWidget();
-    store.setState({ campaign: res.campaign, canvasTab: 'sandbox' });
+    store.setState({
+      campaign: res.campaign,
+      canvasTab: res.campaign.activeWidgetId || '',
+    });
+  };
+
+  const loadWidgetTemplates = async (): Promise<WidgetTemplateMeta[]> => {
+    const res = await repo.getWidgetTemplates();
+    const list = res.templates || [];
+    store.setState({ widgetTemplates: list });
+    return list;
+  };
+
+  const installWidgetTemplate: CanvasViewModel['installWidgetTemplate'] = async (
+    templateId,
+    options
+  ) => {
+    const res = await repo.installWidgetTemplate({
+      templateId,
+      ...options,
+    });
+    store.setState({
+      campaign: res.campaign,
+      canvasTab: res.widget?.id || res.campaign.activeWidgetId || '',
+      mobileTab: 'canvas',
+    });
+    return res.widget;
+  };
+
+  const createWidget: CanvasViewModel['createWidget'] = async (payload) => {
+    const res = await repo.createWidget(payload);
+    store.setState({
+      campaign: res.campaign,
+      canvasTab: res.widget.id,
+      mobileTab: 'canvas',
+    });
+    return res.widget;
+  };
+
+  const updateWidget: CanvasViewModel['updateWidget'] = async (widgetId, patch) => {
+    const res = await repo.updateWidget(widgetId, patch);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteWidget: CanvasViewModel['deleteWidget'] = async (widgetId) => {
+    const res = await repo.deleteWidget(widgetId);
+    store.setState({
+      campaign: res.campaign,
+      canvasTab: res.campaign.activeWidgetId || res.campaign.widgets[0]?.id || '',
+    });
+  };
+
+  const dispatchToWidget: CanvasViewModel['dispatchToWidget'] = async (payload) => {
+    const res = await repo.dispatchWidgetEvent(payload);
+    store.setState({
+      campaign: res.campaign,
+      lastWidgetDispatchEvent: res.event,
+    });
   };
 
   const requestKpWidget = async (requirement: string): Promise<void> => {
     const trimmed = requirement.trim();
     if (!trimmed) return;
-    store.setState({ canvasTab: 'sandbox' });
     await tableVM.sendMessage(
-      `@KP 请结合当前剧情，直接用 write 工具在 widgets/<自定义英文id>.html 写入一个独立可交互 HTML/JS 沙箱组件（写完即由文件监听自动热挂载到右侧动态画布）：${trimmed}（请在 HTML 中加上 <title>，交互动作请用 window.parent.postMessage({ source: "tttrpge-widget", widgetId: "<同文件名id>", action, payload }, "*") 回传给宿主）。`,
+      `@KP 请结合当前剧情，直接用 write 工具在 widgets/<自定义英文id>.html 写入一个独立可交互 HTML/JS 自定义画布组件（写完即直接注册为右侧画布的新标签页并热挂载）：${trimmed}（请在 HTML 中加上 <title>，支持 window.parent.postMessage({ source: "tttrpge-widget", widgetId: "<同文件名id>", action, target: "table"|"stage"|"both"|"host", payload }, "*") 向左侧聊天区或人偶舞台发消息，也可监听 window.addEventListener("message") 接收 source==="tttrpge-host" 的 state_sync / table_message / stage_entry / widget_event 实时推送）。`,
       'main'
     );
   };
@@ -356,10 +446,17 @@ export function createCanvasViewModel(
   const handleWidgetEvent = async ({
     widgetId,
     action,
+    target,
     payload,
-  }: WidgetEventPayload): Promise<void> => {
-    const res = await repo.postWidgetEvent(widgetId, action, payload);
+    requestId,
+  }: WidgetEventPayload): Promise<boolean> => {
+    if (action === 'inspect_puppet' && typeof payload.puppetId === 'string') {
+      store.setState({ inspectedPuppetId: payload.puppetId });
+      return true;
+    }
+    const res = await repo.postWidgetEvent(widgetId, action, payload, target, requestId);
     store.setState({ campaign: res.campaign });
+    return res.ok !== false;
   };
 
   return {
@@ -385,6 +482,12 @@ export function createCanvasViewModel(
     deleteMapZone,
     selectWidget,
     cycleWidget,
+    loadWidgetTemplates,
+    installWidgetTemplate,
+    createWidget,
+    updateWidget,
+    deleteWidget,
+    dispatchToWidget,
     requestKpWidget,
     handleWidgetEvent,
   };

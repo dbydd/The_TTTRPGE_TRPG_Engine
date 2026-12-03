@@ -20,6 +20,7 @@ import type {
 } from '../types';
 import { parseMentionDirectives } from './mentions';
 import { normalizeProviderBaseUrl, resolveModelProtocol } from './providerProtocol';
+import { resolveUpstreamModelLimits } from './upstreamModelLimits';
 
 export interface WakeDecision {
   agent: PiAgentProfile;
@@ -124,6 +125,12 @@ async function runSystemOneBatch(params: {
       const customModelId = s1?.model?.trim() || 'decider-fast';
       apiKeyOverride = s1?.apiKey || campaign.modelConfig.agentApiKey || envTypesafeKey || '';
       if (customBase) {
+        const s1Limits = await resolveUpstreamModelLimits({
+          modelId: customModelId,
+          baseUrl: customBase,
+          apiKey: apiKeyOverride,
+          modelRuntime: runtime,
+        });
         const pid = 'tttrpge-typesafe-custom';
         registry.registerProvider(pid, {
           baseUrl: customBase,
@@ -137,7 +144,7 @@ async function runSystemOneBatch(params: {
               api: 'typesafe-system-one',
               input: ['text', 'image'],
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              contextWindow: 64000,
+              contextWindow: s1Limits.piContextWindow,
             },
           ],
         });
@@ -155,6 +162,12 @@ async function runSystemOneBatch(params: {
       const modelId = s1?.model || campaign.modelConfig.agentModel || '';
       if (baseUrl && modelId && !unsupportedDecisionsEndpoints.has(baseUrl)) {
         apiKeyOverride = s1?.apiKey || campaign.modelConfig.agentApiKey || 'no-key';
+        const oaiLimits = await resolveUpstreamModelLimits({
+          modelId,
+          baseUrl,
+          apiKey: apiKeyOverride,
+          modelRuntime: runtime,
+        });
         const pid = 'tttrpge-system-one-oai';
         registry.registerProvider(pid, {
           baseUrl,
@@ -168,7 +181,7 @@ async function runSystemOneBatch(params: {
               api: 'openai-decisions',
               input: ['text'],
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              contextWindow: 128000,
+              contextWindow: oaiLimits.piContextWindow,
             },
           ],
         });
@@ -224,6 +237,13 @@ async function runSystemOneBatch(params: {
       return { ok: false, engineUsed: 'none', source: 'pi_chat_noul', bools: {}, choices: {} };
     }
     const chatApiKey = s1?.apiKey || campaign.modelConfig.agentApiKey || 'no-key';
+    const chatLimits = await resolveUpstreamModelLimits({
+      modelId: chatModelId,
+      baseUrl: chatBaseUrl,
+      apiKey: chatApiKey,
+      api: chatApi,
+      modelRuntime: runtime,
+    });
     const chatPid = 'tttrpge-s1-chat-router';
     registry.registerProvider(chatPid, {
       baseUrl: chatBaseUrl,
@@ -237,8 +257,8 @@ async function runSystemOneBatch(params: {
           reasoning: false,
           input: ['text'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 128000,
-          maxTokens: 2048,
+          contextWindow: chatLimits.piContextWindow,
+          maxTokens: chatLimits.piMaxTokens,
         },
       ],
     });
@@ -273,7 +293,20 @@ async function runSystemOneBatch(params: {
           },
         ],
       },
-      { apiKey: chatApiKey, temperature: 0.1, signal: AbortSignal.timeout(timeoutMs) }
+      {
+        apiKey: chatApiKey,
+        temperature: 0.1,
+        signal: AbortSignal.timeout(timeoutMs),
+        onPayload: (payload) => {
+          if (chatApi !== 'anthropic-messages' && payload && typeof payload === 'object') {
+            const p = payload as Record<string, unknown>;
+            delete p.max_tokens;
+            delete p.max_completion_tokens;
+            delete p.max_output_tokens;
+          }
+          return payload;
+        },
+      }
     );
 
     const rawText = comp.content
@@ -528,6 +561,14 @@ export async function decideNextStagePuppet(params: {
   stepIndex: number;
   /** When true (e.g. direct KP announcement or user-triggered stage sequence), beat 0 strongly prefers waking at least 1 character if plausible. */
   requireFirstActor?: boolean;
+  /** When true, puppets may re-enter across multiple beats for back-and-forth dramatic interplay instead of being locked out after speaking once. */
+  allowReentry?: boolean;
+  /** Immediate previous speaker ID to avoid back-to-back self-monologue when >= 2 candidates exist. */
+  lastSpeakerId?: string;
+  /** Per-puppet speak count in the current run to balance screen time during multi-round play. */
+  speakCounts?: Record<string, number>;
+  /** When false (explicit multi-beat / continuous stage play), avoids prematurely ending before the requested beats finish. */
+  respectEarlyEnd?: boolean;
 }): Promise<NextStagePuppetDecision> {
   const {
     campaign,
@@ -538,10 +579,23 @@ export async function decideNextStagePuppet(params: {
     primaryActorName,
     stepIndex,
     requireFirstActor = true,
+    allowReentry = false,
+    lastSpeakerId,
+    speakCounts = {},
+    respectEarlyEnd = true,
   } = params;
 
-  const excluded = new Set([...alreadyActedPuppetIds, ...excludePuppetIds]);
-  const candidates = campaign.puppets.filter((p) => !excluded.has(p.id));
+  const hardExcluded = allowReentry
+    ? new Set(excludePuppetIds)
+    : new Set([...alreadyActedPuppetIds, ...excludePuppetIds]);
+  const baseCandidates = campaign.puppets.filter((p) => !hardExcluded.has(p.id));
+  // Avoid immediate back-to-back self-monologue when at least one other eligible puppet exists
+  const nonRepeatCandidates =
+    lastSpeakerId && baseCandidates.length > 1
+      ? baseCandidates.filter((p) => p.id !== lastSpeakerId)
+      : baseCandidates;
+  const candidates = nonRepeatCandidates.length > 0 ? nonRepeatCandidates : baseCandidates;
+
   if (candidates.length === 0) {
     return {
       nextPuppet: null,
@@ -549,12 +603,12 @@ export async function decideNextStagePuppet(params: {
       endSceneBeat: true,
       endProbability: 1,
       allScores: [],
-      reason: '所有在场人偶均已在本幕完成接戏',
+      reason: '当前没有可登台接戏的在场人偶',
       engineUsed: 'exhausted',
     };
   }
 
-  // On step 0, if KP explicitly named a primary actor who is in candidates, prioritize them first
+  // On step 0, if KP/user explicitly named a primary actor who is in candidates, prioritize them first
   if (stepIndex === 0 && primaryActorName?.trim()) {
     const q = primaryActorName.trim();
     const directPrimary = candidates.find(
@@ -571,7 +625,7 @@ export async function decideNextStagePuppet(params: {
           probability: p.id === directPrimary.id ? 0.99 : 0,
           react: p.id === directPrimary.id,
         })),
-        reason: `KP 公告指定主焦点角色「${directPrimary.name}」率先接戏`,
+        reason: `指定主焦点角色「${directPrimary.name}」率先接戏`,
         engineUsed: 'primary_actor_hint',
       };
     }
@@ -584,12 +638,15 @@ export async function decideNextStagePuppet(params: {
   const questions: Record<string, ClassifierQuestion> = {};
 
   for (const p of candidates) {
+    const count = speakCounts[p.id] ?? 0;
     questions[`react_${p.id}`] = {
       type: 'bool',
-      instructions: `判断尚未在本幕发言的在场角色「${p.name}」（${p.roleType === 'npc' ? 'NPC' : 'PC'}，${p.titleLine}）承接刚刚的 KP 公告与前序演出后，此刻是否应该接着上台做出戏内反应。`,
+      instructions: allowReentry
+        ? `判断在场角色「${p.name}」（${p.roleType === 'npc' ? 'NPC' : 'PC'}，${p.titleLine}，本轮已演 ${count} 拍）承接上一拍台词与动作后，此刻是否适合紧接着接戏互动。`
+        : `判断尚未在本幕发言的在场角色「${p.name}」（${p.roleType === 'npc' ? 'NPC' : 'PC'}，${p.titleLine}）承接刚刚的 KP 公告与前序演出后，此刻是否应该接着上台做出戏内反应。`,
       criteria: {
-        true: `KP 公告或刚开口的同伴直接面向全体/涉及「${p.name}」/在同场引发重大异变或提问，需要「${p.name}」表态、接话或采取戏内行动。`,
-        false: `该事件与「${p.name}」无关、TA 不在物理感知范围内（如私下耳语/昏迷/离场），或本幕不需要 TA 再抢戏。`,
+        true: `刚刚的舞台推进或前一位角色的话茬/动作直接涉及「${p.name}」、面向全体，或需要「${p.name}」自然接话、反驳、观察细节或推进互动。`,
+        false: `该事件与「${p.name}」无关、TA 不在物理感知范围内（如私下耳语/昏迷/离场），或此时由其他人接戏更合适。`,
       },
     } satisfies ClassifierBoolQuestion;
   }
@@ -597,25 +654,28 @@ export async function decideNextStagePuppet(params: {
   if (candidates.length > 1) {
     const choiceCriteria: Record<string, string> = {};
     for (const p of candidates) {
-      choiceCriteria[p.id] = `让「${p.name}」（${p.roleType === 'npc' ? 'NPC' : 'PC'}，${p.titleLine}）紧接着登台接戏——当 TA 最直接被点名/直面冲突，或在戏剧顺序上最自然承接上一句台词时选此项。`;
+      const count = speakCounts[p.id] ?? 0;
+      choiceCriteria[p.id] = `让「${p.name}」（${p.roleType === 'npc' ? 'NPC' : 'PC'}，${p.titleLine}${
+        allowReentry ? `，本轮已演 ${count} 拍` : ''
+      }）紧接着登台接戏——当 TA 最直接被点名/直面冲突，或在戏剧顺序上最自然承接上一句台词时选此项。`;
     }
     questions.next_speaker = {
       type: 'choice',
       instructions:
         stepIndex === 0
-          ? '在尚未发言的在场角色中，紧接 KP 刚刚的舞台公告，谁在戏剧节奏与站位上最应该【第一个】开口或行动？'
-          : `已有角色（${alreadyActedNames.join(' → ')}）先后接戏，在剩余尚未发言的角色中，谁最应该紧接着承接上一幕行动与台词？`,
+          ? '在候选在场角色中，紧接当前舞台画面，谁在戏剧节奏与站位上最应该【第一个】开口或行动？'
+          : `已有演出顺序（${alreadyActedNames.slice(-6).join(' → ')}），在下一拍候选角色中，谁最应该紧接着承接上一幕行动与台词？`,
       criteria: choiceCriteria,
     } satisfies ClassifierChoiceQuestion;
   }
 
-  if (stepIndex > 0) {
+  if (stepIndex > 0 && respectEarlyEnd) {
     questions.end_scene_beat = {
       type: 'bool',
-      instructions: `当前已有 ${alreadyActedNames.length} 名角色（${alreadyActedNames.join(' → ')}）针对本幕公告顺序完成了演绎。判断本幕人偶接戏是否已经充分完整、应当自然收尾把节奏交回玩家/KP。`,
+      instructions: `当前已有 ${alreadyActedNames.length} 拍演出（${alreadyActedNames.slice(-6).join(' → ')}）。判断本幕人偶接戏是否已经充分完整、应当自然收尾把节奏交回玩家/KP。`,
       criteria: {
-        true: '直接相关的人偶都已给出充分反应，或局势已停在悬念/等待玩家决策与检定的节点，继续让剩余角色发言会显得拖沓抢戏。',
-        false: '同场还有关键在场同伴或 NPC 尚未对刚刚的突发异变/直接质问/全员公告表态，需要继续按顺序接戏。',
+        true: '直接相关的人偶都已给出充分反应，或局势已停在悬念/等待玩家决策与检定的节点，继续发言会显得拖沓抢戏。',
+        false: '同场还有关键在场同伴或 NPC 尚未对刚刚的突发异变/直接质问/对话表态，需要继续按顺序接戏。',
       },
     } satisfies ClassifierBoolQuestion;
   }
@@ -632,15 +692,17 @@ export async function decideNextStagePuppet(params: {
       location: campaign.currentLocation,
       time: campaign.currentTime,
       stepIndex,
+      allowReentry,
       originKpAnnouncement: originBeat.slice(0, 500),
       latestStageBeat: latestBeat.slice(0, 420),
-      alreadyActedOrder: alreadyActedNames,
+      alreadyActedOrder: alreadyActedNames.slice(-8),
       remainingCandidates: candidates.map((c) => ({
         id: c.id,
         name: c.name,
         roleType: c.roleType,
         titleLine: c.titleLine,
         condition: c.stateProjection.condition,
+        spokenCount: speakCounts[c.id] ?? 0,
       })),
       recentStage,
     },
@@ -652,7 +714,7 @@ export async function decideNextStagePuppet(params: {
   const effectiveThreshold = stepIndex === 0 ? Math.max(0.4, baseThreshold - 0.1) : baseThreshold;
 
   if (batch.ok) {
-    const endProb = stepIndex > 0 ? (batch.bools.end_scene_beat ?? 0) : 0;
+    const endProb = stepIndex > 0 && respectEarlyEnd ? (batch.bools.end_scene_beat ?? 0) : 0;
     const scored: StageReactDecision[] = candidates
       .map((p) => {
         const prob = batch.bools[`react_${p.id}`] ?? 0;
@@ -662,7 +724,12 @@ export async function decideNextStagePuppet(params: {
 
     // Check explicit stop condition on follow-up steps (unless a remaining puppet has overwhelming urgency >= 0.82)
     const topScored = scored[0];
-    if (stepIndex > 0 && endProb >= 0.65 && (!topScored || topScored.probability < 0.82)) {
+    if (
+      stepIndex > 0 &&
+      respectEarlyEnd &&
+      endProb >= 0.65 &&
+      (!topScored || topScored.probability < 0.82)
+    ) {
       return {
         nextPuppet: null,
         probability: 0,
@@ -683,6 +750,10 @@ export async function decideNextStagePuppet(params: {
       picked = chosenEntry;
     } else if (topScored && topScored.probability >= effectiveThreshold) {
       picked = topScored;
+    } else if (!respectEarlyEnd) {
+      // Explicit multi-round / continuous stage play: keep the dramatic rhythm moving with the strongest next responder
+      const best = chosenEntry || topScored;
+      if (best) picked = { ...best, react: true };
     } else if (stepIndex === 0 && requireFirstActor) {
       // On beat 0 right after KP announcement / user stage trigger, pick the best candidate if non-trivial
       const floorCandidate =
@@ -720,8 +791,9 @@ export async function decideNextStagePuppet(params: {
   }
 
   // Deterministic fallback when System One is off or unreachable:
-  // Order cleanly by direct mention in latest/origin beat -> PCs -> NPCs, cap at 2 turns when System One is off.
-  if (stepIndex >= 2) {
+  // In single-pass mode (`!allowReentry`), cap at 2 turns; in multi-round mode (`allowReentry`),
+  // rotate fairly across all eligible puppets prioritizing least-recently-spoken & directly mentioned!
+  if (!allowReentry && respectEarlyEnd && stepIndex >= 2) {
     return {
       nextPuppet: null,
       probability: 0,
@@ -732,9 +804,11 @@ export async function decideNextStagePuppet(params: {
       engineUsed: 'fallback',
     };
   }
-  const combinedText = `${originBeat}\n${latestBeat}`;
-  const mentioned = candidates.find((p) => combinedText.includes(p.name));
-  const fallbackTarget = mentioned || candidates[0];
+  const byLeastSpoken = [...candidates].sort(
+    (a, b) => (speakCounts[a.id] ?? 0) - (speakCounts[b.id] ?? 0)
+  );
+  const mentioned = byLeastSpoken.find((p) => latestBeat.includes(p.name));
+  const fallbackTarget = mentioned || byLeastSpoken[0];
   return {
     nextPuppet: fallbackTarget,
     probability: mentioned ? 0.8 : 0.65,

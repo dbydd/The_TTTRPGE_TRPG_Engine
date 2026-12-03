@@ -1,9 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CampaignSnapshot, LoreEntry, PiAgentProfile, QuestCard } from '../types';
+import { resolveLlmWikiDir } from './llmWiki';
 
 export type FsToolName = 'read' | 'write' | 'edit' | 'ls' | 'find' | 'grep';
 export type FsAccessMode = 'read' | 'write' | 'list';
+
+const ALLOWED_ASSET_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']);
+
+function isAllowedAssetUploadFile(relPosix: string): boolean {
+  if (!relPosix.startsWith('assets/uploads/')) return false;
+  const sub = relPosix.slice('assets/uploads/'.length);
+  if (!sub || sub.includes('/')) return false;
+  return ALLOWED_ASSET_IMAGE_EXTS.has(path.extname(sub).toLowerCase());
+}
 
 export interface FsPolicyDecision {
   allowed: boolean;
@@ -192,6 +202,8 @@ function evaluateKpAccess(
     top === 'widgets' ||
     top === '.context' ||
     top === 'stickers' ||
+    top === 'assets' ||
+    top === 'llmwiki' ||
     relPosix === 'assets.json'
   ) {
     return { allowed: true, relPosix };
@@ -219,7 +231,7 @@ function evaluateKpAccess(
   return {
     allowed: false,
     relPosix,
-    reason: `KP 写权限仅开放给 puppets/、lore/、quests/、handouts/、map/、widgets/、.context/、stickers/、assets.json 与 players/${agent.id}/workspace/。`,
+    reason: `KP 写权限仅开放给 puppets/、lore/、quests/、handouts/、map/、widgets/、.context/、stickers/、assets/、llmwiki/、assets.json 与 players/${agent.id}/workspace/。`,
   };
 }
 
@@ -242,6 +254,12 @@ function evaluatePlayerAccess(
     if (relPosix === 'handouts/rules.json' || relPosix === 'map/board.json') {
       return { allowed: true, relPosix };
     }
+    if (isAllowedAssetUploadFile(relPosix)) {
+      return { allowed: true, relPosix };
+    }
+    if (relPosix.startsWith('llmwiki/') && relPosix.length > 'llmwiki/'.length) {
+      return { allowed: true, relPosix };
+    }
     if (relPosix === selfAgentsMd) {
       if (agent.allowSelfEdit) {
         return { allowed: true, relPosix };
@@ -255,7 +273,7 @@ function evaluatePlayerAccess(
     return {
       allowed: false,
       relPosix,
-      reason: `权限拦截：玩家「${agent.name}」仅可写入 ${selfWorkspacePrefix}/、handouts/rules.json、map/board.json${
+      reason: `权限拦截：玩家「${agent.name}」仅可写入 ${selfWorkspacePrefix}/、assets/uploads/*.png|jpg|webp|gif|svg、llmwiki/*、handouts/rules.json、map/board.json${
         agent.allowSelfEdit ? ` 或 ${selfAgentsMd}` : ''
       }（拒绝写入：${relPosix || '.'}）。`,
     };
@@ -360,13 +378,14 @@ function evaluatePlayerAccess(
     };
   }
 
-  // 6. Public campaign surfaces: handouts/, map/, widgets/, stickers/, assets/
+  // 6. Public campaign surfaces: handouts/, map/, widgets/, stickers/, assets/, llmwiki/
   if (
     top === 'handouts' ||
     top === 'map' ||
     top === 'widgets' ||
     top === 'stickers' ||
     top === 'assets' ||
+    top === 'llmwiki' ||
     relPosix === 'assets.json'
   ) {
     return { allowed: true, relPosix };
@@ -377,6 +396,27 @@ function evaluatePlayerAccess(
     relPosix,
     reason: `权限拦截：玩家「${agent.name}」无权访问「${relPosix}」。`,
   };
+}
+
+function tryResolveExternalLlmWikiAccess(
+  ctx: FsAccessContext,
+  rawTargetPath: string | undefined
+): { matched: false } | { matched: true; relPosix: string } {
+  const trimmed = (rawTargetPath || '').trim();
+  if (!trimmed) return { matched: false };
+  const loc = resolveLlmWikiDir(ctx.projectDir, ctx.camp);
+  if (!loc.isExternal) return { matched: false };
+  const wikiReal = resolveRealPathWithNonExistentTail(loc.wikiDir);
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(ctx.cwd, trimmed);
+  const targetReal = resolveRealPathWithNonExistentTail(candidate);
+  const rel = path.relative(wikiReal, targetReal);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return { matched: false };
+  }
+  const relPosix = rel === '' || rel === '.' ? '' : rel.split(path.sep).join('/');
+  return { matched: true, relPosix };
 }
 
 /**
@@ -390,6 +430,19 @@ export function evaluateFsAccess(
 ): FsPolicyDecision {
   const resolved = resolveProjectRelativePosix(ctx.projectDir, ctx.cwd, rawTargetPath);
   if (!resolved.ok) {
+    // Allow explicit user-configured external local LLMWiki mount
+    const extWiki = tryResolveExternalLlmWikiAccess(ctx, rawTargetPath);
+    if (extWiki.matched) {
+      const deny = isUniversallyDenied(extWiki.relPosix);
+      if (deny) {
+        return {
+          allowed: false,
+          relPosix: `llmwiki:${extWiki.relPosix}`,
+          reason: `权限拦截：${deny}。`,
+        };
+      }
+      return { allowed: true, relPosix: `llmwiki:${extWiki.relPosix}` };
+    }
     return { allowed: false, reason: resolved.reason };
   }
   const universalDeny = isUniversallyDenied(resolved.relPosix);
@@ -517,4 +570,57 @@ export function filterFsToolResultText(
     return 'No matches found';
   }
   return kept.join('\n');
+}
+
+/**
+ * Host-enforced safety guardrail when `bash` is explicitly enabled globally or for a specific Agent.
+ * Blocks credential exfiltration (`project.json`, `profile.json`, `runtime.sqlite`, `.checkpoints`,
+ * `.pi-sessions`, env dump) and blocks AI PLs from reading KP-only secrets or other players' folders.
+ */
+export function evaluateBashCommand(
+  ctx: FsAccessContext,
+  rawCommand: string
+): FsPolicyDecision {
+  const cmd = (rawCommand || '').trim();
+  if (!cmd) {
+    return { allowed: false, reason: 'Bash 命令不能为空。' };
+  }
+  const universalPatterns: Array<{ re: RegExp; reason: string }> = [
+    { re: /\bproject\.json\b/i, reason: '禁止在 Bash 中读取或修改 project.json（包含凭据配置）' },
+    { re: /\bprofile\.json\b/i, reason: '禁止在 Bash 中读取或修改 players/*/profile.json（包含凭据配置）' },
+    { re: /\.sqlite\b|runtime\.sqlite/i, reason: '禁止在 Bash 中直接访问 SQLite 运行时数据库' },
+    { re: /(?:^|[\s/'"])\.checkpoints(?:\/|$|\s|['"])/i, reason: '禁止在 Bash 中访问 .checkpoints 目录' },
+    { re: /(?:^|[\s/'"])\.pi-sessions(?:\/|$|\s|['"])/i, reason: '禁止在 Bash 中访问 .pi-sessions 目录' },
+    { re: /(?:^|[\s/'"])\.pi-agent(?:\/|$|\s|['"])/i, reason: '禁止在 Bash 中访问 .pi-agent 凭据目录' },
+    { re: /(?:^|[;&|\s])(?:printenv|env)(?:\s*$|\s+[|>&;])/i, reason: '禁止在 Bash 中导出宿主机环境变量' },
+    { re: /API_KEY|SECRET_KEY|AUTH_TOKEN/i, reason: '禁止在 Bash 中读取 API Key 或凭据环境变量' },
+  ];
+  for (const rule of universalPatterns) {
+    if (rule.re.test(cmd)) {
+      return { allowed: false, reason: `Bash 权限防火墙拦截：${rule.reason}。` };
+    }
+  }
+
+  if (ctx.agent.kind !== 'kp') {
+    const playerBlocked: Array<{ re: RegExp; reason: string }> = [
+      { re: /KP_SYSTEM\.md|STAGE_SYSTEM\.md/i, reason: '玩家不可访问 KP / 舞台专用系统文件' },
+      { re: /\bpuppets\/[^/\s]+\.json\b/i, reason: '玩家不可读取 puppets/*.json 原始配置文件' },
+    ];
+    for (const rule of playerBlocked) {
+      if (rule.re.test(cmd)) {
+        return { allowed: false, reason: `Bash 权限防火墙拦截：${rule.reason}。` };
+      }
+    }
+    const playerDirMatches = cmd.matchAll(/players\/([a-zA-Z0-9_-]+)/g);
+    for (const m of playerDirMatches) {
+      if (m[1] && m[1] !== ctx.agent.id) {
+        return {
+          allowed: false,
+          reason: `Bash 权限防火墙拦截：玩家「${ctx.agent.name}」不可访问其他成员目录 players/${m[1]}。`,
+        };
+      }
+    }
+  }
+
+  return { allowed: true };
 }

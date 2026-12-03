@@ -8,6 +8,7 @@ import type {
   AgentTraceItem,
   McpServerConfigItem,
   PiAgentProfile,
+  SharedAgentRef,
   UserRole,
 } from '../types/trpg';
 
@@ -36,6 +37,8 @@ export interface AgentWorkbenchViewModel {
       allowSelfEdit?: boolean;
       plugins?: string[];
       codemodeEnabled?: boolean | null;
+      bashEnabled?: boolean | null;
+      sharedRef?: SharedAgentRef | null;
       mcpServers?: Record<string, McpServerConfigItem>;
     }
   ) => Promise<void>;

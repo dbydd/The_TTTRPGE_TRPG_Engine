@@ -1,25 +1,43 @@
 import type { LLMProtocolKnobs, ModelApiProtocol } from '../types';
 import { normalizeProviderBaseUrl } from './providerProtocol';
+import {
+  PROTOCOL_REQUIRED_MAX_TOKENS_FALLBACK,
+  resolveUpstreamModelLimits,
+} from './upstreamModelLimits';
+
+function getExplicitMaxTokens(knobs: LLMProtocolKnobs | undefined): number | undefined {
+  if (typeof knobs?.maxTokens === 'number' && Number.isFinite(knobs.maxTokens) && knobs.maxTokens > 0) {
+    return Math.round(knobs.maxTokens);
+  }
+  return undefined;
+}
 
 /**
  * Applies per-model sampling, output token, and protocol-specific knobs
  * (reasoning_effort, verbosity, chat_template_kwargs.enable_thinking, extraBodyJson)
  * onto an OpenAI-compatible chat completion payload.
+ *
+ * By default (when `knobs.maxTokens` is unset or <= 0), omits `max_tokens` / `max_completion_tokens`
+ * so the upstream provider & model use their own native defaults without arbitrary local caps.
  */
 export function buildProtocolPayload(
   basePayload: Record<string, unknown>,
   knobs: LLMProtocolKnobs | undefined,
-  defaultMaxTokens: number,
-  includeProtocolExtensions: boolean
+  defaultMaxTokens?: number,
+  includeProtocolExtensions = false
 ): { payload: Record<string, unknown>; hasExtensions: boolean } {
   const payload: Record<string, unknown> = { ...basePayload };
-  // maxTokens === 0 means "omit max_tokens, let the model use its native ceiling (up to 1M+)"
-  if (knobs?.maxTokens === 0) {
+  const explicitMaxTokens = getExplicitMaxTokens(knobs);
+  if (explicitMaxTokens !== undefined) {
+    payload.max_tokens = explicitMaxTokens;
+  } else if (knobs?.maxTokens === 0) {
     delete payload.max_tokens;
-  } else if (typeof knobs?.maxTokens === 'number' && Number.isFinite(knobs.maxTokens) && knobs.maxTokens >= 128) {
-    payload.max_tokens = Math.min(1_000_000, Math.round(knobs.maxTokens));
-  } else if (defaultMaxTokens > 0) {
-    payload.max_tokens = defaultMaxTokens;
+    delete payload.max_completion_tokens;
+  } else if (typeof defaultMaxTokens === 'number' && Number.isFinite(defaultMaxTokens) && defaultMaxTokens > 0) {
+    payload.max_tokens = Math.round(defaultMaxTokens);
+  } else {
+    delete payload.max_tokens;
+    delete payload.max_completion_tokens;
   }
 
   if (typeof knobs?.topP === 'number' && Number.isFinite(knobs.topP) && knobs.topP > 0 && knobs.topP <= 1) {
@@ -79,18 +97,25 @@ export function buildProtocolPayload(
 /**
  * Shared Pi `before_provider_request` payload patcher reused by both
  * PiSessionHub (OOC Agents) and PiPuppetHub (IC Puppets).
+ *
+ * When the user has NOT explicitly configured a positive `knobs.maxTokens`, strips
+ * Pi-synthesized `max_tokens` / `max_completion_tokens` / `max_output_tokens` on OpenAI-family
+ * protocols so upstream models use their native default limits instead of local hardcoded caps.
+ * (Anthropic `/v1/messages` requires `max_tokens` by protocol, so Pi's resolved upstream value is kept.)
  */
 export function applyProviderRequestKnobs(
   payload: Record<string, unknown>,
   knobs: LLMProtocolKnobs | undefined,
   activeApi?: string
 ): void {
-  if (!knobs) return;
+  const explicitMaxTokens = getExplicitMaxTokens(knobs);
   if (activeApi !== 'anthropic-messages') {
-    if (knobs.maxTokens === 0) {
+    if (explicitMaxTokens === undefined) {
       delete payload.max_tokens;
       delete payload.max_completion_tokens;
+      delete payload.max_output_tokens;
     }
+    if (!knobs) return;
     if (typeof knobs.presencePenalty === 'number' && knobs.presencePenalty !== 0) {
       payload.presence_penalty = knobs.presencePenalty;
     }
@@ -106,6 +131,8 @@ export function applyProviderRequestKnobs(
         enable_thinking: knobs.enableThinking === 'on',
       };
     }
+  } else if (!knobs) {
+    return;
   }
   if (knobs.extraBodyJson?.trim()) {
     try {
@@ -156,7 +183,7 @@ export async function callSingleTurnCompletion(params: {
     userPrompt,
     temperature = 0.8,
     knobs,
-    defaultMaxTokens = 4096,
+    defaultMaxTokens,
     timeoutMs = 90000,
   } = params;
 
@@ -164,6 +191,8 @@ export async function callSingleTurnCompletion(params: {
   if (!normalizedBase || !model) {
     return { ok: false, text: '', modelUsed: model, error: 'missing baseUrl or model' };
   }
+
+  const explicitMaxTokens = getExplicitMaxTokens(knobs);
 
   try {
     if (api === 'anthropic-messages') {
@@ -173,10 +202,23 @@ export async function callSingleTurnCompletion(params: {
         'anthropic-version': '2023-06-01',
       };
       if (apiKey) headers['x-api-key'] = apiKey;
+      const resolvedLimits =
+        explicitMaxTokens === undefined
+          ? await resolveUpstreamModelLimits({
+              modelId: model,
+              baseUrl,
+              apiKey,
+              api,
+              knobs,
+            })
+          : undefined;
       const maxTokens =
-        typeof knobs?.maxTokens === 'number' && Number.isFinite(knobs.maxTokens) && knobs.maxTokens >= 128
-          ? Math.min(200_000, Math.round(knobs.maxTokens))
-          : defaultMaxTokens;
+        explicitMaxTokens ??
+        (typeof defaultMaxTokens === 'number' && defaultMaxTokens > 0
+          ? Math.round(defaultMaxTokens)
+          : undefined) ??
+        resolvedLimits?.upstreamMaxOutputTokens ??
+        PROTOCOL_REQUIRED_MAX_TOKENS_FALLBACK;
       const payload: Record<string, unknown> = {
         model,
         system: systemPrompt,
@@ -219,10 +261,15 @@ export async function callSingleTurnCompletion(params: {
         input: userPrompt,
         temperature,
       };
-      if (typeof knobs?.maxTokens === 'number' && Number.isFinite(knobs.maxTokens) && knobs.maxTokens >= 128) {
-        payload.max_output_tokens = Math.min(1_000_000, Math.round(knobs.maxTokens));
-      } else if (knobs?.maxTokens !== 0 && defaultMaxTokens > 0) {
-        payload.max_output_tokens = defaultMaxTokens;
+      if (explicitMaxTokens !== undefined) {
+        payload.max_output_tokens = explicitMaxTokens;
+      } else if (
+        knobs?.maxTokens !== 0 &&
+        typeof defaultMaxTokens === 'number' &&
+        Number.isFinite(defaultMaxTokens) &&
+        defaultMaxTokens > 0
+      ) {
+        payload.max_output_tokens = Math.round(defaultMaxTokens);
       }
       if (typeof knobs?.topP === 'number' && Number.isFinite(knobs.topP) && knobs.topP > 0 && knobs.topP <= 1) {
         payload.top_p = knobs.topP;

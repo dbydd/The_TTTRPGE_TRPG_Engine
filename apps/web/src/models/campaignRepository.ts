@@ -7,6 +7,7 @@ import type {
   MobileTabId,
   StorageSummary,
   UserRole,
+  WidgetHostDispatchEvent,
 } from '../types/trpg';
 
 export interface CampaignPayload {
@@ -33,7 +34,8 @@ export interface CampaignRepository extends TrpgApiClient {
   setViewerRole?: (role: UserRole) => void;
   connectRealtime: (
     onSync: (event: RealtimeSyncEvent) => void,
-    onAgentTrace?: (payload: AgentTraceWsPayload) => void
+    onAgentTrace?: (payload: AgentTraceWsPayload) => void,
+    onWidgetEvent?: (event: WidgetHostDispatchEvent) => void
   ) => () => void;
 }
 
@@ -69,7 +71,8 @@ export const httpCampaignRepository: CampaignRepository = {
 
   connectRealtime(
     onSync: (event: RealtimeSyncEvent) => void,
-    onAgentTrace?: (payload: AgentTraceWsPayload) => void
+    onAgentTrace?: (payload: AgentTraceWsPayload) => void,
+    onWidgetEvent?: (event: WidgetHostDispatchEvent) => void
   ): () => void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
       return () => {};
@@ -151,7 +154,7 @@ export const httpCampaignRepository: CampaignRepository = {
             type?: string;
             projectId?: string;
             agentId?: string;
-            event?: AgentLiveTraceEvent;
+            event?: AgentLiveTraceEvent | WidgetHostDispatchEvent;
             campaign?: CampaignSnapshot;
             checkpoints?: CheckpointInfo[];
             storage?: StorageSummary;
@@ -168,8 +171,10 @@ export const httpCampaignRepository: CampaignRepository = {
             onAgentTrace?.({
               projectId: msg.projectId || '',
               agentId: msg.agentId,
-              event: msg.event,
+              event: msg.event as AgentLiveTraceEvent,
             });
+          } else if (msg.type === 'widget_event' && msg.event) {
+            onWidgetEvent?.(msg.event as WidgetHostDispatchEvent);
           }
         } catch {
           // ignore malformed frame

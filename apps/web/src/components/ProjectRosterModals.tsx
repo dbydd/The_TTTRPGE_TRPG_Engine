@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
-import { Plus, Settings2, X } from 'lucide-react';
-import type { PiAgentProfile, PuppetCard } from '../types/trpg';
+import React, { useEffect, useRef, useState } from 'react';
+import { Copy, FolderOpen, Link2, Plus, RefreshCw, Settings2, Upload, X } from 'lucide-react';
+import type { PiAgentProfile, PuppetCard, SharedAgentSummary } from '../types/trpg';
 
 interface CastRosterModalProps {
   agents: PiAgentProfile[];
@@ -21,6 +21,12 @@ interface CastRosterModalProps {
     personality?: string;
     ownerPlayerId?: string;
   }) => Promise<void>;
+  onListSharedAgents?: () => Promise<{ vaultDir: string; agents: SharedAgentSummary[] }>;
+  onMountSharedAgent?: (
+    sharedId: string,
+    mode: 'reference' | 'copy'
+  ) => Promise<void>;
+  onImportAgentBundle?: (bundle: Record<string, unknown>) => Promise<void>;
   onClose: () => void;
 }
 
@@ -31,6 +37,9 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
   onInspectPuppet,
   onCreateAgent,
   onCreatePuppet,
+  onListSharedAgents,
+  onMountSharedAgent,
+  onImportAgentBundle,
   onClose,
 }) => {
   const [tab, setTab] = useState<'players' | 'puppets'>('players');
@@ -43,6 +52,32 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
   const [newCharTitle, setNewCharTitle] = useState('');
   const [newCharOwner, setNewCharOwner] = useState(agents[0]?.id || 'kp-core');
   const [busy, setBusy] = useState(false);
+
+  const [sharedVaultDir, setSharedVaultDir] = useState('');
+  const [sharedAgents, setSharedAgents] = useState<SharedAgentSummary[]>([]);
+  const [sharedLoading, setSharedLoading] = useState(false);
+  const [sharedNotice, setSharedNotice] = useState('');
+  const bundleInputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadSharedVault = async () => {
+    if (!onListSharedAgents) return;
+    setSharedLoading(true);
+    try {
+      const res = await onListSharedAgents();
+      setSharedVaultDir(res.vaultDir);
+      setSharedAgents(res.agents);
+    } catch {
+      // ignore
+    } finally {
+      setSharedLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'players') {
+      void loadSharedVault();
+    }
+  }, [tab]);
 
   return (
     <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true">
@@ -105,6 +140,7 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                             ? '人类直控'
                             : `${ag.llmConfig.mode} (${ag.llmConfig.model})`}
                           {ag.kind !== 'human_pl' && ag.allowSelfEdit ? ' · 允许自改' : ''}
+                          {ag.sharedRef?.sharedId ? ` · 共享引用(${ag.sharedRef.sharedId})` : ''}
                         </div>
                       </div>
                     </div>
@@ -178,6 +214,158 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {(onListSharedAgents || onImportAgentBundle) && (
+                <div className="inspector-section" style={{ marginTop: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <h4 className="inspector-label" style={{ margin: 0 }}>
+                      <FolderOpen size={13} style={{ verticalAlign: -2, marginRight: 5 }} />
+                      本机共享 Agent 人物卡库 &amp; 导入记忆包
+                    </h4>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {onImportAgentBundle && (
+                        <>
+                          <input
+                            ref={bundleInputRef}
+                            type="file"
+                            accept=".json,application/json"
+                            style={{ display: 'none' }}
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (!file) return;
+                              setBusy(true);
+                              setSharedNotice('');
+                              try {
+                                const parsed = JSON.parse(await file.text()) as Record<string, unknown>;
+                                await onImportAgentBundle(parsed);
+                                setSharedNotice(`已成功导入人物卡包：${file.name}`);
+                              } catch (err) {
+                                setSharedNotice(`导入失败：${String(err)}`);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-quiet"
+                            disabled={busy}
+                            onClick={() => bundleInputRef.current?.click()}
+                          >
+                            <Upload size={13} />
+                            导入 JSON 人物卡包
+                          </button>
+                        </>
+                      )}
+                      {onListSharedAgents && (
+                        <button
+                          type="button"
+                          className="btn-quiet"
+                          disabled={sharedLoading}
+                          onClick={() => void loadSharedVault()}
+                        >
+                          <RefreshCw size={13} />
+                          {sharedLoading ? '扫描中…' : '刷新共享库'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {sharedVaultDir && (
+                    <div className="stage-speaker-meta" style={{ marginTop: 4 }}>
+                      当前共享目录：<code>{sharedVaultDir}</code>（可在「项目设置 → 存档、知识库与共享目录」更改）
+                    </div>
+                  )}
+                  {sharedNotice && (
+                    <div className="stage-speaker-meta" style={{ marginTop: 4, color: 'var(--accent)' }}>
+                      {sharedNotice}
+                    </div>
+                  )}
+                  {sharedAgents.length === 0 ? (
+                    <div className="stage-speaker-meta" style={{ marginTop: 6 }}>
+                      共享目录暂无人物卡。可在任意成员的「独立配置 → 个人档案」里点击「发布到共享目录」后跨团引用。
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                      {sharedAgents.map((sa) => (
+                        <div
+                          key={sa.sharedId}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            padding: '8px 10px',
+                            backgroundColor: 'var(--bg-surface)',
+                            borderLeft: `3px solid ${sa.accentColor}`,
+                            borderRadius: 4,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div className="pc-stat-name">
+                              {sa.name} · {sa.titleBadge}{' '}
+                              <span className="stage-speaker-meta">({sa.sharedId})</span>
+                            </div>
+                            <div className="stage-speaker-meta">
+                              {sa.archetype || '共享桌友'}
+                              {sa.puppetName ? ` · 含人偶「${sa.puppetName}」` : ''}
+                              {sa.hasPiSession ? ` · 含持久会话(${sa.sessionFileCount ?? 1})` : ''}
+                              {` · 工作区 ${sa.workspaceFileCount} 份 · 记忆 ${sa.memoryEntryCount} 条`}
+                            </div>
+                          </div>
+                          {onMountSharedAgent && (
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                style={{ padding: '5px 9px', fontSize: 12 }}
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  setSharedNotice('');
+                                  try {
+                                    await onMountSharedAgent(sa.sharedId, 'reference');
+                                    setSharedNotice(`已通过实时共享引用挂载「${sa.name}」`);
+                                  } catch (err) {
+                                    setSharedNotice(`挂载失败：${String(err)}`);
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                title="挂载为实时共享引用：与其他战役实时共享 AGENTS.md、持久 Pi 会话（.pi-sessions）与 Hindsight 记忆库"
+                              >
+                                <Link2 size={12} /> 共享引用挂载
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-quiet"
+                                style={{ padding: '5px 9px', fontSize: 12 }}
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  setSharedNotice('');
+                                  try {
+                                    await onMountSharedAgent(sa.sharedId, 'copy');
+                                    setSharedNotice(`已复制独立副本「${sa.name}」到本团`);
+                                  } catch (err) {
+                                    setSharedNotice(`复制失败：${String(err)}`);
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                title="复制一份本团独立副本，后续改动不影响共享目录"
+                              >
+                                <Copy size={12} /> 复制副本
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 

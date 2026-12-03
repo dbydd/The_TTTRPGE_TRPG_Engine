@@ -38,7 +38,17 @@ import type {
   TableImageAttachment,
   TableMessage,
   ToolTraceStep,
+  WidgetHostDispatchEvent,
 } from '../types';
+import {
+  buildAgentHistoryTurns,
+  readAgentSessionHistory,
+  searchAgentSessionHistory,
+} from './agentHistoryRecall';
+import {
+  formatCompactTokens,
+  type LiveAgentTelemetryOverride,
+} from './agentTelemetry';
 import {
   loadAgentStablePrefixFiles,
   renderCompiledPrefixPreview,
@@ -46,6 +56,7 @@ import {
 } from './contextFiles';
 import { DirectorStack } from './directorStack';
 import {
+  evaluateBashCommand,
   evaluateFsAccess,
   filterFsToolResultText,
   isFsToolName,
@@ -53,6 +64,13 @@ import {
 } from './fsPolicy';
 import { buildAgentHindsightExtension, getAgentPrivateBankId, getPublicBankId, resolveEffectiveHindsightConfig } from './hindsightRag';
 import { applyProviderRequestKnobs } from './llmParams';
+import { resolveLlmWikiDir } from './llmWiki';
+import {
+  copyPiSessionsBestEffort,
+  findNewestPiSessionJsonl,
+  resolveAgentPiSessionDir,
+} from './sharedAgentVault';
+import { resolveUpstreamModelLimits } from './upstreamModelLimits';
 import {
   createForceToolDirector,
   createKpAdjudicationDirector,
@@ -61,6 +79,7 @@ import {
   type SessionYieldTurn,
 } from './sessionDirectors';
 import {
+  isAgentBashEnabled,
   isAgentCodemodeEnabled,
   resolveAgentMcpConfig,
   resolveAgentPiPluginPaths,
@@ -144,6 +163,7 @@ export interface PiHubHostCallbacks {
     projectId: string,
     params: { messageId: string; channelId: string; actorName: string; skill: string }
   ) => void;
+  broadcastWidgetEvent?: (event: WidgetHostDispatchEvent) => void;
 }
 
 export interface AgentCapabilityDiagnostic {
@@ -152,6 +172,9 @@ export interface AgentCapabilityDiagnostic {
   sessionActive: boolean;
   codemodeEnabled: boolean;
   codemodeMode: 'on' | 'only';
+  bashEnabled: boolean;
+  assetsUploadsDir: string;
+  llmwikiDir: string;
   mcpServers: AgentPiMcpServerDiagnostic[];
   mcpErrors: string[];
   configuredExtensionPaths: string[];
@@ -198,6 +221,7 @@ interface ManagedSession {
   resourceLoader: DefaultResourceLoader;
   codemodeEnabled: boolean;
   codemodeMode: 'on' | 'only';
+  bashEnabled: boolean;
   mcpConfig: LoadedMcpConfig;
   modelRuntime: ModelRuntime;
   modelRegistry: ModelRegistry;
@@ -221,6 +245,11 @@ interface ManagedSession {
   liveDraftText: string;
   activeToolName: string | null;
   lastStreamBroadcastAt: number;
+  isCompacting: boolean;
+  compactionBeforeTokens?: number;
+  lastCompactionAt?: string;
+  lastCompactionBeforeTokens?: number;
+  lastCompactionAfterTokens?: number;
   pendingRewindCheckpointId?: string;
   unsubscribe: () => void;
 }
@@ -393,6 +422,10 @@ function computeConfigFingerprint(
     kind: agent.kind,
     codemodeEnabled: isAgentCodemodeEnabled(agent, camp),
     codemodeMode: camp.modelConfig.codemodeMode || 'on',
+    bashEnabled: isAgentBashEnabled(agent, camp),
+    llmwikiDir: camp.modelConfig.llmwikiDir || '',
+    sharedAgentsDir: camp.modelConfig.sharedAgentsDir || '',
+    sharedRef: agent.sharedRef || null,
     globalMcp: camp.modelConfig.mcpServers || null,
     agentMcp: agent.mcpServers || null,
     piExtensions: camp.modelConfig.piExtensions || [],
@@ -472,6 +505,42 @@ export class PiSessionHub {
     await Promise.all(tasks);
   }
 
+  getAgentLiveTelemetryOverride(
+    projectId: string,
+    agentId: string
+  ): LiveAgentTelemetryOverride | null {
+    const managed = this.sessions.get(this.key(projectId, agentId));
+    if (!managed) return null;
+    let contextTokens: number | null = null;
+    let contextWindow: number | null = null;
+    try {
+      const ctxUsage = managed.session.getContextUsage();
+      if (ctxUsage) {
+        if (typeof ctxUsage.tokens === 'number' && Number.isFinite(ctxUsage.tokens)) {
+          contextTokens = Math.round(ctxUsage.tokens);
+        }
+        if (typeof ctxUsage.contextWindow === 'number' && Number.isFinite(ctxUsage.contextWindow)) {
+          contextWindow = Math.round(ctxUsage.contextWindow);
+        }
+      }
+    } catch {
+      // fall back to disk transcript
+    }
+    if (contextWindow === null && managed.session.model?.contextWindow) {
+      contextWindow = managed.session.model.contextWindow;
+    }
+    return {
+      model: managed.session.model?.id,
+      sessionFile: managed.session.sessionFile,
+      contextTokens,
+      contextWindow,
+      isCompacting: managed.isCompacting,
+      lastCompactionAt: managed.lastCompactionAt,
+      lastCompactionBeforeTokens: managed.lastCompactionBeforeTokens,
+      lastCompactionAfterTokens: managed.lastCompactionAfterTokens,
+    };
+  }
+
   private buildCapabilityDiagnostic(
     projectId: string,
     projectDir: string,
@@ -487,6 +556,8 @@ export class PiSessionHub {
     const extRes = managed?.resourceLoader.getExtensions();
     const skillsRes = managed?.resourceLoader.getSkills();
     const hindsightCfg = resolveEffectiveHindsightConfig(camp);
+    const assetsUploadsDir = path.join(projectDir, 'assets', 'uploads');
+    const wikiLoc = resolveLlmWikiDir(projectDir, camp);
 
     return {
       agentId: ag.id,
@@ -494,6 +565,9 @@ export class PiSessionHub {
       sessionActive: Boolean(managed),
       codemodeEnabled: managed?.codemodeEnabled ?? isAgentCodemodeEnabled(ag, camp),
       codemodeMode: managed?.codemodeMode ?? (camp.modelConfig.codemodeMode || 'on'),
+      bashEnabled: managed?.bashEnabled ?? isAgentBashEnabled(ag, camp),
+      assetsUploadsDir,
+      llmwikiDir: wikiLoc.wikiDir,
       mcpServers: mcp.servers.map((s) => ({
         name: s.name,
         enabled: s.config.enabled !== false,
@@ -517,7 +591,7 @@ export class PiSessionHub {
         ? {
             enabled: true,
             baseUrl: hindsightCfg.baseUrl,
-            privateBankId: getAgentPrivateBankId(camp.id, ag.id),
+            privateBankId: getAgentPrivateBankId(camp.id, ag.id, ag),
             publicBankId: getPublicBankId(camp.id),
             publicAccess: ag.kind === 'kp' ? 'read-write' : 'read',
           }
@@ -609,6 +683,32 @@ export class PiSessionHub {
     }
   }
 
+  private buildRuntimePathsAddendum(
+    projectDir: string,
+    camp: CampaignSnapshot,
+    agent: PiAgentProfile
+  ): string {
+    const assetsAbs = path.join(projectDir, 'assets', 'uploads');
+    const wikiLoc = resolveLlmWikiDir(projectDir, camp);
+    const bashOn = isAgentBashEnabled(agent, camp);
+    const codemodeOn = isAgentCodemodeEnabled(agent, camp);
+    return [
+      ``,
+      `## 运行时工作路径与工具权限说明（宿主机动态注入）`,
+      `- **共享素材库目录（所有 Agent 均可写入图片，自动收录到素材库）**：`,
+      `  - 项目相对路径：\`assets/uploads/\``,
+      `  - 宿主机绝对路径（可供外部 MCP 生图工具填写 \`output_path\`）：\`${assetsAbs}\``,
+      `  - Web 引用 URL：\`/assets/uploads/<文件名>\`；发图到聊天室可用 \`post_table_message(imagePaths=["assets/uploads/<文件名>"])\`；如果 MCP 生图工具直接返回图像块（base64 image），宿主也会自动落盘并收录到素材库。`,
+      `- **本地 LLMWiki 知识库入口**：`,
+      `  - 相对入口：\`llmwiki/INDEX.md\`${wikiLoc.isExternal ? `（外部挂载绝对路径：\`${wikiLoc.wikiDir}\`）` : `（绝对路径：\`${wikiLoc.wikiDir}\`）`}`,
+      `- **沙箱与执行权限**：CodeMode 沙箱=${codemodeOn ? '已开启' : '已关闭'} · Bash 终端=${bashOn ? '已开启（受宿主机凭据与视角防火墙约束）' : '已关闭'}`,
+      `- **个人完整会话历史回查（压缩后原文不丢失）**：即使触发上下文压缩，你自己的完整历史对话与工具记录也永久保留在个人会话档案中。需要核对被压缩前的原话、数值、线索或前团细节时，随时调用只读工具 \`search_my_history(query)\` 检索编号，再调用 \`read_my_history(aroundIndex/startIndex)\` 精读原文（严格仅限你本人历史，不可窥探他人会话）。`,
+      ...(agent.sharedRef?.sharedId
+        ? [`- **跨团共享人物卡引用**：已挂载共享身份 \`${agent.sharedRef.sharedId}\`（AGENTS.md、持久 Pi 会话与共享记忆将跨战役同步）`]
+        : []),
+    ].join('\n');
+  }
+
   buildAgentSystemPrompt(
     agent: PiAgentProfile,
     camp: CampaignSnapshot,
@@ -616,7 +716,7 @@ export class PiSessionHub {
   ): string {
     const resolvedDir = projectDir || this.host.getStore(camp.id).getProjectDir();
     const prefix = loadAgentStablePrefixFiles(resolvedDir, agent, camp);
-    return renderCompiledPrefixPreview(prefix);
+    return `${renderCompiledPrefixPreview(prefix)}\n${this.buildRuntimePathsAddendum(resolvedDir, camp, agent)}`;
   }
 
   private buildCustomTools(
@@ -1103,6 +1203,173 @@ export class PiSessionHub {
           });
           recordTrace('create_channel', resultText);
           return { content: [{ type: 'text', text: resultText }], details: {} };
+        },
+      }),
+
+      defineTool({
+        name: 'dispatch_widget_event',
+        label: '向右侧自定义画布推送实时事件',
+        description:
+          '向右侧已挂载的可编程自定义画布标签页实时推送结构化事件（经 WebSocket + postMessage 抵达 iframe 内的 window.addEventListener("message")），用于触发画布动画、更新自定义面板状态、解锁谜题或同步线索。',
+        promptSnippet:
+          'dispatch_widget_event: 向右侧自定义画布标签页推送实时双向事件（targetWidgetId 可传具体 widgetId 或 "*"）',
+        parameters: Type.Object({
+          targetWidgetId: Type.Optional(
+            Type.String({
+              description: '目标组件 ID（如 widgets/<id>.html 中的 id）；传 "*" 或留空表示推送给当前全部活跃画布标签页',
+            })
+          ),
+          eventType: Type.String({
+            description: '自定义事件类型名，例如 clue_unlocked / alarm_level / state_patch / table_note',
+          }),
+          payload: Type.Optional(
+            Type.Record(Type.String(), Type.Unknown(), {
+              description: '随事件推送的任意 JSON 数据载荷对象',
+            })
+          ),
+        }),
+        execute: async (_id, params) => {
+          const targetWidgetId = params.targetWidgetId?.trim() || '*';
+          const payloadObj =
+            params.payload && typeof params.payload === 'object' ? params.payload : {};
+          const event: WidgetHostDispatchEvent = {
+            id: `wev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            targetWidgetId,
+            eventType: params.eventType.trim() || 'agent_event',
+            sourcePane: 'agent',
+            sourceLabel: agent.name,
+            payload: payloadObj,
+            timestamp: nowTime(),
+          };
+          withCamp((camp) => {
+            camp.bridgeLogs.unshift({
+              id: `blog-disp-${Date.now().toString(36)}`,
+              time: event.timestamp,
+              direction: 'host_to_widget',
+              summary: `${agent.name} → 画布(${targetWidgetId}) 推送 ${event.eventType}(${JSON.stringify(payloadObj).slice(0, 140)})`,
+            });
+            camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
+          });
+          host.broadcastWidgetEvent?.(event);
+          recordTrace('dispatch_widget_event', `向画布(${targetWidgetId})推送 ${event.eventType}`);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `已向右侧自定义画布(${targetWidgetId})推送实时事件「${event.eventType}」。`,
+              },
+            ],
+            details: { eventId: event.id, targetWidgetId, eventType: event.eventType } as Record<
+              string,
+              unknown
+            >,
+          };
+        },
+      }),
+
+      defineTool({
+        name: 'search_my_history',
+        label: '检索我自己的完整会话历史',
+        description:
+          '只读检索你本人的完整 Pi 会话历史（包含上下文压缩前的所有原始消息、你发过的桌边发言、舞台直播与工具记录，以及共享持久会话中的前团历史）。绝不访问他人会话。返回带编号 #index 的命中摘录，随后可配合 read_my_history 精读上下文。',
+        promptSnippet:
+          'search_my_history: 检索自己完整会话历史（含压缩前原文与前团记忆），返回 #index 编号供 read_my_history 精读',
+        parameters: Type.Object({
+          query: Type.String({
+            description: '搜索关键词或空格分隔的多关键词（如人名、地名、道具名、约定内容）',
+          }),
+          limit: Type.Optional(
+            Type.Number({ description: '最多返回命中条数（默认 12，最大 30）' })
+          ),
+          scope: Type.Optional(
+            Type.Union(
+              [
+                Type.Literal('all'),
+                Type.Literal('before_compaction'),
+                Type.Literal('messages'),
+                Type.Literal('tools'),
+              ],
+              {
+                description:
+                  '检索范围：all（全部，默认）| before_compaction（仅检索最近一次压缩之前的历史）| messages（仅对话消息）| tools（仅工具调用与返回）',
+              }
+            )
+          ),
+        }),
+        execute: async (_toolCallId, params) => {
+          const entries = managedRef.current?.session.sessionManager.getBranch() ?? [];
+          const res = searchAgentSessionHistory(entries, {
+            query: params.query,
+            limit: params.limit,
+            scope: params.scope,
+          });
+          recordTrace(
+            'search_my_history',
+            `检索个人历史「${params.query.slice(0, 32)}」命中 ${res.matches.length}/${res.totalTurns} 条`
+          );
+          return {
+            content: [{ type: 'text', text: res.formatted }],
+            details: {
+              totalTurns: res.totalTurns,
+              preCompactionTurns: res.preCompactionTurns,
+              latestCompactionIndex: res.latestCompactionIndex,
+              matchCount: res.matches.length,
+            } as Record<string, unknown>,
+          };
+        },
+      }),
+
+      defineTool({
+        name: 'read_my_history',
+        label: '精读我自己的完整历史窗口',
+        description:
+          '按 1-based 序号窗口精读你本人的完整 Pi 会话历史原文（含上下文压缩前的所有未压缩对话与前团记录）。常配合 search_my_history 返回的 #index 编号传入 aroundIndex 使用，也可不传参数读取最新窗口。',
+        promptSnippet:
+          'read_my_history: 按 aroundIndex 或 startIndex 精读自己完整历史原文（含压缩前内容）',
+        parameters: Type.Object({
+          aroundIndex: Type.Optional(
+            Type.Number({
+              description: '以 search_my_history 返回的 #index 编号为中心读取前后上下文窗口',
+            })
+          ),
+          startIndex: Type.Optional(
+            Type.Number({
+              description: '从第几条历史开始向后顺序读取（1-based；若传了 aroundIndex 则以 aroundIndex 为准）',
+            })
+          ),
+          limit: Type.Optional(
+            Type.Number({ description: '读取条数（默认 12，最大 40）' })
+          ),
+          includeToolDetails: Type.Optional(
+            Type.Boolean({ description: '是否附带工具入参/返回明细（默认 false）' })
+          ),
+          includeThinking: Type.Optional(
+            Type.Boolean({ description: '是否附带当时自己的内心思路（默认 false）' })
+          ),
+        }),
+        execute: async (_toolCallId, params) => {
+          const entries = managedRef.current?.session.sessionManager.getBranch() ?? [];
+          const res = readAgentSessionHistory(entries, {
+            aroundIndex: params.aroundIndex,
+            startIndex: params.startIndex,
+            limit: params.limit,
+            includeToolDetails: params.includeToolDetails,
+            includeThinking: params.includeThinking,
+          });
+          recordTrace(
+            'read_my_history',
+            `回读个人历史 #${res.fromIndex}~#${res.toIndex}（共 ${res.totalTurns} 条）`
+          );
+          return {
+            content: [{ type: 'text', text: res.formatted }],
+            details: {
+              totalTurns: res.totalTurns,
+              preCompactionTurns: res.preCompactionTurns,
+              latestCompactionIndex: res.latestCompactionIndex,
+              fromIndex: res.fromIndex,
+              toIndex: res.toIndex,
+            } as Record<string, unknown>,
+          };
         },
       }),
     ];
@@ -1636,10 +1903,16 @@ export class PiSessionHub {
     const isKp = agent.kind === 'kp';
     store.getAgentWorkspaceDir(agent.id);
     const cwd = store.getProjectDir();
-    const sessionDir = path.join(store.getProjectDir(), 'players', agent.id, '.pi-sessions');
-    const agentDir = path.join(store.getProjectDir(), 'players', agent.id, '.pi-agent');
+    const localSessionDir = path.join(cwd, 'players', agent.id, '.pi-sessions');
+    const resolvedSession = resolveAgentPiSessionDir(cwd, camp, agent);
+    const sessionDir = resolvedSession.sessionDir;
+    const agentDir = path.join(cwd, 'players', agent.id, '.pi-agent');
     fs.mkdirSync(sessionDir, { recursive: true });
     fs.mkdirSync(agentDir, { recursive: true });
+    // If bound to a shared persistent session and the shared dir is empty while local has prior history, seed it once
+    if (resolvedSession.isShared && !findNewestPiSessionJsonl(sessionDir)) {
+      copyPiSessionsBestEffort(localSessionDir, sessionDir);
+    }
 
     const cfg = agent.llmConfig;
     const {
@@ -1659,16 +1932,14 @@ export class PiSessionHub {
     });
     const modelRegistry = new ModelRegistry(modelRuntime);
 
-    const contextWindow =
-      cfg.contextMaxChars && cfg.contextMaxChars >= 2000
-        ? Math.round(cfg.contextMaxChars / 2)
-        : 1_000_000;
-    const maxTokens =
-      typeof cfg.maxTokens === 'number' && cfg.maxTokens > 0
-        ? Math.min(1_000_000, Math.round(cfg.maxTokens))
-        : isKp
-          ? 16384
-          : 8192;
+    const primaryLimits = await resolveUpstreamModelLimits({
+      modelId: primaryModelId,
+      baseUrl: primaryBaseUrl,
+      apiKey: primaryApiKey,
+      api: primaryApi,
+      knobs: cfg,
+      modelRuntime,
+    });
 
     const primaryProviderId = `tttrpge-${agent.id}-primary`;
     modelRegistry.registerProvider(primaryProviderId, {
@@ -1682,9 +1953,16 @@ export class PiSessionHub {
           api: primaryApi,
           reasoning: true,
           input: ['text', 'image'],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow,
-          maxTokens,
+          cost: primaryLimits.pricing
+            ? {
+                input: primaryLimits.pricing.input,
+                output: primaryLimits.pricing.output,
+                cacheRead: primaryLimits.pricing.cacheRead,
+                cacheWrite: primaryLimits.pricing.cacheWrite,
+              }
+            : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: primaryLimits.piContextWindow,
+          maxTokens: primaryLimits.piMaxTokens,
           samplingParams: {
             temperature: cfg.temperature ?? 0.8,
             ...(typeof cfg.topP === 'number' ? { topP: cfg.topP } : {}),
@@ -1703,6 +1981,14 @@ export class PiSessionHub {
       fbModelId &&
       (fbBaseUrl !== primaryBaseUrl || fbModelId !== primaryModelId || fallbackApi !== primaryApi)
     ) {
+      const fbLimits = await resolveUpstreamModelLimits({
+        modelId: fbModelId,
+        baseUrl: fbBaseUrl,
+        apiKey: fbApiKey,
+        api: fallbackApi,
+        knobs: cfg,
+        modelRuntime,
+      });
       const fbProviderId = `tttrpge-${agent.id}-fallback`;
       modelRegistry.registerProvider(fbProviderId, {
         baseUrl: fbBaseUrl,
@@ -1715,9 +2001,16 @@ export class PiSessionHub {
             api: fallbackApi,
             reasoning: true,
             input: ['text', 'image'],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow,
-            maxTokens,
+            cost: fbLimits.pricing
+              ? {
+                  input: fbLimits.pricing.input,
+                  output: fbLimits.pricing.output,
+                  cacheRead: fbLimits.pricing.cacheRead,
+                  cacheWrite: fbLimits.pricing.cacheWrite,
+                }
+              : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: fbLimits.piContextWindow,
+            maxTokens: fbLimits.piMaxTokens,
             samplingParams: { temperature: cfg.temperature ?? 0.8 },
           },
         ],
@@ -1727,6 +2020,7 @@ export class PiSessionHub {
 
     const codemodeEnabled = isAgentCodemodeEnabled(agent, camp);
     const codemodeMode: 'on' | 'only' = camp.modelConfig.codemodeMode || 'on';
+    const bashEnabled = isAgentBashEnabled(agent, camp);
     const mcpConfig = resolveAgentMcpConfig({
       projectDir: store.getProjectDir(),
       agentDir,
@@ -1739,10 +2033,9 @@ export class PiSessionHub {
       camp,
       agent,
     });
-    const hasCodemodeMcp = mcpConfig.servers.some(
-      (s) => s.config.enabled !== false && (s.config.exposure ?? 'codemode') === 'codemode'
-    );
-    const shouldLoadCodemode = codemodeEnabled || (mcpConfig.autoEnableCodemode !== false && hasCodemodeMcp);
+    // Respect explicit user disable (`codemodeEnabled === false` globally or on this agent)!
+    const shouldLoadCodemode = codemodeEnabled;
+    const runtimeSystemPrompt = `${stablePrefix.systemPromptFile.content}\n${this.buildRuntimePathsAddendum(store.getProjectDir(), camp, agent)}`;
 
     const primaryModel = modelRuntime.getModel(primaryProviderId, primaryModelId);
     const settingsManager = SettingsManager.inMemory(
@@ -1803,7 +2096,7 @@ export class PiSessionHub {
             },
           }
         : {}),
-      systemPrompt: stablePrefix.systemPromptFile.content,
+      systemPrompt: runtimeSystemPrompt,
       agentsFilesOverride: () => ({
         agentsFiles: stablePrefix.agentsFiles.map((f) => ({
           path: f.absPath,
@@ -1814,8 +2107,30 @@ export class PiSessionHub {
         ...extensionFactories,
         (pi) => {
           pi.on('tool_call', async (event) => {
-            if (!isFsToolName(event.toolName)) return;
             const input = (event.input || {}) as Record<string, unknown>;
+            if (event.toolName === 'bash') {
+              const liveCamp = this.host.loadCampaign(projectId);
+              const liveAgent = liveCamp.agents.find((a) => a.id === agent.id) || agent;
+              if (!isAgentBashEnabled(liveAgent, liveCamp)) {
+                return {
+                  block: true,
+                  reason: `权限拦截：当前未对「${liveAgent.name}」启用 Bash 终端执行权限。`,
+                };
+              }
+              const cmd = typeof input.command === 'string' ? input.command : '';
+              const bashDecision = evaluateBashCommand(
+                { projectDir: store.getProjectDir(), cwd, camp: liveCamp, agent: liveAgent },
+                cmd
+              );
+              if (!bashDecision.allowed) {
+                return {
+                  block: true,
+                  reason: bashDecision.reason || 'Bash 权限防火墙已拦截该命令。',
+                };
+              }
+              return;
+            }
+            if (!isFsToolName(event.toolName)) return;
             const targetPath =
               typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '.';
             const liveCamp = this.host.loadCampaign(projectId);
@@ -1861,7 +2176,84 @@ export class PiSessionHub {
               }
             }
 
-            if (!isFsToolName(event.toolName)) return;
+            // 0. Auto-capture inline images returned by MCP tools / scripts into shared 素材库 (`assets/uploads/` + `assets.json`)
+            if (!isFsToolName(event.toolName)) {
+              const savedInlineNotes: string[] = [];
+              const liveCamp = this.host.loadCampaign(projectId);
+              const liveAgent = liveCamp.agents.find((a) => a.id === agent.id) || agent;
+              const uploadsDir = store.getUploadsDir();
+              const newlyWrittenFiles: string[] = [];
+
+              if (Array.isArray(event.content)) {
+                let imgIdx = 0;
+                for (const block of event.content) {
+                  if (!block || typeof block !== 'object') continue;
+                  const b = block as { type?: string; data?: string; mimeType?: string };
+                  if (b.type === 'image' && typeof b.data === 'string' && b.data.length > 32) {
+                    const mime = (b.mimeType || 'image/png').toLowerCase();
+                    const ext = mime.includes('jpeg') || mime.includes('jpg')
+                      ? '.jpg'
+                      : mime.includes('webp')
+                        ? '.webp'
+                        : mime.includes('gif')
+                          ? '.gif'
+                          : mime.includes('svg')
+                            ? '.svg'
+                            : '.png';
+                    const safeTool = event.toolName.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 24);
+                    const fileName = `mcp-${liveAgent.id}-${safeTool}-${Date.now().toString(36)}-${imgIdx++}${ext}`;
+                    try {
+                      const rawB64 = b.data.replace(/^data:image\/[^;]+;base64,/i, '');
+                      fs.writeFileSync(path.join(uploadsDir, fileName), Buffer.from(rawB64, 'base64'));
+                      newlyWrittenFiles.push(fileName);
+                      savedInlineNotes.push(
+                        `[素材库已自动收录] 图像已保存至 assets/uploads/${fileName}（Web URL: /assets/uploads/${fileName}，可在 post_table_message(imagePaths=["assets/uploads/${fileName}"]) 或 map/board.json 中直接引用）`
+                      );
+                    } catch {
+                      // ignore malformed base64 image block
+                    }
+                  }
+                }
+              }
+
+              // Also scan `assets/uploads/` whenever MCP / bash / codemode ran, so images written directly to disk by external MCP servers auto-register into 素材库 immediately!
+              const shouldScanUploads =
+                newlyWrittenFiles.length > 0 ||
+                event.toolName === 'bash' ||
+                event.toolName === 'codemode' ||
+                event.toolName.startsWith('mcp__');
+              if (shouldScanUploads) {
+                const addedAssets = store.syncUploadedImagesToAssets(liveCamp, {
+                  sourceLabel: `${liveAgent.name} (${event.toolName})`,
+                  extraTags: [liveAgent.name, event.toolName.startsWith('mcp__') ? 'MCP生图' : '工具生图'],
+                });
+                if (addedAssets.length > 0) {
+                  this.host.saveCampaign(projectId, liveCamp);
+                  this.host.broadcastCampaign(liveCamp, {
+                    text: `${liveAgent.name} 生成了 ${addedAssets.length} 张素材并已自动收录到素材库`,
+                    targetTab: 'table',
+                  });
+                  if (savedInlineNotes.length === 0) {
+                    for (const a of addedAssets) {
+                      const rel = a.url.replace(/^\/+/, '');
+                      savedInlineNotes.push(
+                        `[素材库已自动收录] 检测到新图像 ${rel}（URL: ${a.url}），已自动加入素材库。`
+                      );
+                    }
+                  }
+                }
+              }
+
+              if (savedInlineNotes.length > 0 && Array.isArray(event.content)) {
+                return {
+                  content: [
+                    ...event.content,
+                    { type: 'text' as const, text: savedInlineNotes.join('\n') },
+                  ],
+                };
+              }
+              return;
+            }
             const targetPath =
               typeof input.path === 'string' && input.path.trim() ? input.path.trim() : '.';
 
@@ -2006,14 +2398,20 @@ export class PiSessionHub {
     });
     await resourceLoader.reload();
 
-    const sessionManager = SessionManager.continueRecent(cwd, sessionDir);
+    // Open the newest .jsonl in this agent's dedicated (or shared) sessionDir with explicit `cwdOverride = cwd`.
+    // Unlike `SessionManager.continueRecent`, this preserves continuous cross-campaign session history even when
+    // the session was originally created under a different campaign directory!
+    const newestSessionFile = findNewestPiSessionJsonl(sessionDir);
+    const sessionManager = newestSessionFile
+      ? SessionManager.open(newestSessionFile, sessionDir, cwd)
+      : SessionManager.create(cwd, sessionDir);
     const { session } = await createAgentSession({
       cwd,
       agentDir,
       modelRuntime,
       model: primaryModel,
       thinkingLevel: mapThinkingLevel(cfg.reasoningEffort),
-      excludeTools: ['bash', 'powershell'],
+      excludeTools: bashEnabled ? ['powershell'] : ['bash', 'powershell'],
       customTools,
       resourceLoader,
       sessionManager,
@@ -2023,8 +2421,8 @@ export class PiSessionHub {
     // Bind Pi extensions & fire `session_start` so MCP servers connect and user Pi extensions initialize!
     await session.bindExtensions({});
 
-    // Activate built-in file tools + custom TRPG tools + direct Pi extension tools + direct MCP tools + codemode (keep deferred cold-path tools deferred; never bash/powershell!)
-    const blockedTools = new Set(['bash', 'powershell']);
+    // Activate built-in file tools + optional bash (when globally/per-agent enabled) + custom TRPG tools + direct Pi extension tools + direct MCP tools + codemode
+    const blockedTools = new Set(bashEnabled ? ['powershell'] : ['bash', 'powershell']);
     const directRegisteredNames = session
       .getAllTools()
       .filter((t) => {
@@ -2039,6 +2437,7 @@ export class PiSessionHub {
       'ls',
       'find',
       'grep',
+      ...(bashEnabled ? ['bash'] : []),
       ...customTools.map((t) => t.name),
       ...directRegisteredNames,
     ]);
@@ -2064,6 +2463,7 @@ export class PiSessionHub {
       resourceLoader,
       codemodeEnabled: shouldLoadCodemode,
       codemodeMode,
+      bashEnabled,
       mcpConfig,
       modelRuntime,
       modelRegistry,
@@ -2086,6 +2486,7 @@ export class PiSessionHub {
       liveDraftText: '',
       activeToolName: null,
       lastStreamBroadcastAt: 0,
+      isCompacting: false,
       unsubscribe: () => {},
     };
     managedRef.current = managed;
@@ -2099,9 +2500,73 @@ export class PiSessionHub {
     // Seeds pre-existing campaign opening/history visible to this agent once, then Pi owns 100% of persistent context forever.
     if (session.messages.length === 0) {
       await this.hydrateInitialSessionOnce(managed, agent, camp, store);
+    } else if (resolvedSession.isShared) {
+      await this.announceCrossCampaignSwitchIfNeeded(managed, sessionManager, camp, cwd);
     }
 
     return managed;
+  }
+
+  /**
+   * When a shared persistent Pi session resumes inside a DIFFERENT campaign than where it last ran,
+   * appends one concise non-triggering transition marker so the agent keeps full cross-campaign continuity
+   * without conflating table rules or leaking secrets from the previous campaign.
+   */
+  private async announceCrossCampaignSwitchIfNeeded(
+    managed: ManagedSession,
+    sessionManager: SessionManager,
+    camp: CampaignSnapshot,
+    cwd: string
+  ): Promise<void> {
+    try {
+      const branch = sessionManager.getBranch();
+      let lastCampaignId: string | null = null;
+      let lastCwd: string | null = null;
+      for (const entry of branch) {
+        if (
+          entry.type === 'custom_message' &&
+          entry.customType === 'trpg_campaign_switch' &&
+          entry.details &&
+          typeof entry.details === 'object'
+        ) {
+          const d = entry.details as { campaignId?: unknown; cwd?: unknown };
+          if (typeof d.campaignId === 'string') lastCampaignId = d.campaignId;
+          if (typeof d.cwd === 'string') lastCwd = d.cwd;
+        }
+      }
+      const headerCwd = sessionManager.getHeader()?.cwd || null;
+      const resolvedNow = path.resolve(cwd);
+      const effectivePrevCwd = lastCwd ? path.resolve(lastCwd) : headerCwd ? path.resolve(headerCwd) : null;
+
+      const sameCampaign =
+        (lastCampaignId !== null && lastCampaignId === camp.id) ||
+        (lastCampaignId === null && effectivePrevCwd !== null && effectivePrevCwd === resolvedNow);
+      if (sameCampaign) return;
+
+      const notice = [
+        `[跨团换桌同步 · 共享持久会话已接入新跑团桌]`,
+        `当前跑团：《${camp.title}》（${camp.subtitle || '自定义模组'}，项目 ID：${camp.id}）`,
+        `当前戏内地点「${camp.currentLocation}」 · 戏内时间 ${camp.currentTime} · 剧情时钟 ${camp.clockProgress}/6。`,
+        `你的跨团长期记忆与连续会话上下文完整保留；请以当前项目根目录下的 .context/RULES.md、世界书与文件为准，严格遵守本桌规则与戏内外信息隔离边界，不要把上一个模组的剧透或戏内设定混入本桌戏内。`,
+      ].join('\n');
+
+      await managed.session.sendCustomMessage(
+        {
+          customType: 'trpg_campaign_switch',
+          content: notice,
+          display: true,
+          details: {
+            campaignId: camp.id,
+            campaignTitle: camp.title,
+            cwd: resolvedNow,
+            switchedAt: new Date().toISOString(),
+          },
+        },
+        { triggerTurn: false }
+      );
+    } catch {
+      // Best-effort transition marker; never block session creation
+    }
   }
 
   private async hydrateInitialSessionOnce(
@@ -2447,23 +2912,75 @@ export class PiSessionHub {
         managed.currentRunSteps.slice(-6),
         managed.activeChannelId
       );
+    } else if (ev.type === 'message_end') {
+      const msg = (ev as { message?: { role?: string } }).message;
+      if (msg?.role === 'assistant') {
+        this.host.broadcastCampaign(camp);
+      }
     } else if (ev.type === 'compaction_start') {
-      managed.currentRunSteps.push({ label: 'Pi 正在自动压缩历史上下文...', done: false });
+      const reasonLabel =
+        ev.reason === 'overflow' ? '溢出' : ev.reason === 'manual' ? '手动' : '自动';
+      managed.isCompacting = true;
+      try {
+        const usage = managed.session.getContextUsage();
+        managed.compactionBeforeTokens =
+          typeof usage?.tokens === 'number' && Number.isFinite(usage.tokens)
+            ? Math.round(usage.tokens)
+            : undefined;
+      } catch {
+        managed.compactionBeforeTokens = undefined;
+      }
+      managed.currentRunSteps.push({
+        label: `Pi 正在执行上下文${reasonLabel}压缩...`,
+        done: false,
+      });
       this.pushLiveTraceEvent(managed, {
         kind: 'compaction',
-        summary: `开始上下文自动压缩（${ev.reason}）`,
+        summary: `开始上下文${reasonLabel}压缩（${ev.reason}）`,
       });
       this.host.broadcastActivity(
         camp,
         agent.id,
         'thinking',
-        '自动压缩上下文...',
+        `上下文${reasonLabel}压缩中...`,
         managed.currentRunSteps.slice(-6),
         managed.activeChannelId
       );
+      this.host.broadcastCampaign(camp, {
+        text: `🗜️ 「${agent.name}」上下文接近上限，正在执行${reasonLabel}压缩…`,
+        targetTab: 'table',
+      });
     } else if (ev.type === 'compaction_end') {
+      const reasonLabel =
+        ev.reason === 'overflow' ? '溢出' : ev.reason === 'manual' ? '手动' : '自动';
+      managed.isCompacting = false;
       const pending = [...managed.currentRunSteps].reverse().find((s) => !s.done);
       if (pending) pending.done = true;
+
+      const beforeTokens =
+        typeof ev.result?.tokensBefore === 'number' && Number.isFinite(ev.result.tokensBefore)
+          ? Math.round(ev.result.tokensBefore)
+          : managed.compactionBeforeTokens;
+      let afterTokens: number | undefined;
+      try {
+        const postUsage = managed.session.getContextUsage();
+        if (typeof postUsage?.tokens === 'number' && Number.isFinite(postUsage.tokens)) {
+          afterTokens = Math.round(postUsage.tokens);
+        }
+      } catch {
+        // fallback below
+      }
+      if (afterTokens === undefined && ev.result?.summary) {
+        afterTokens = Math.max(500, Math.round(ev.result.summary.length / 2.2));
+      }
+
+      const nowIso = new Date().toISOString();
+      if (!ev.aborted && !ev.errorMessage) {
+        managed.lastCompactionAt = nowIso;
+        managed.lastCompactionBeforeTokens = beforeTokens;
+        managed.lastCompactionAfterTokens = afterTokens;
+      }
+
       this.pushLiveTraceEvent(managed, {
         kind: 'compaction',
         isError: Boolean(ev.errorMessage || ev.aborted),
@@ -2471,8 +2988,105 @@ export class PiSessionHub {
           ? `上下文压缩失败：${ev.errorMessage.slice(0, 80)}`
           : ev.aborted
             ? '上下文压缩已中止'
-            : '上下文压缩完成',
+            : `上下文${reasonLabel}压缩完成${
+                beforeTokens !== undefined && afterTokens !== undefined
+                  ? `（${formatCompactTokens(beforeTokens)} → ${formatCompactTokens(afterTokens)}）`
+                  : ''
+              }`,
         detail: ev.result?.summary?.slice(0, 600),
+      });
+
+      // Emit an in-game system message in the active channel (zero private summary leakage!)
+      const fresh = this.host.loadCampaign(managed.projectId);
+      const targetChannelId = fresh.channels.some((c) => c.id === managed.activeChannelId)
+        ? managed.activeChannelId
+        : 'main';
+      let compactionCount = 1;
+      let totalHistoryTurns = 0;
+      let preCompactionTurns = 0;
+      try {
+        const branchEntries = managed.session.sessionManager.getBranch();
+        compactionCount = Math.max(
+          1,
+          branchEntries.filter((e) => e.type === 'compaction').length
+        );
+        const histStats = buildAgentHistoryTurns(branchEntries);
+        totalHistoryTurns = histStats.turns.length;
+        preCompactionTurns = histStats.preCompactionTurns;
+      } catch {
+        compactionCount = 1;
+      }
+
+      // Inject a self-scoped post-compaction history pointer into THIS agent's session (non-triggering)
+      // so the agent knows its full pre-compaction transcript is intact and directly searchable/readable!
+      if (!ev.errorMessage && !ev.aborted) {
+        const historyHint = [
+          `[个人完整历史档案索引 · 上下文已压缩但原文完整保留]`,
+          `你刚刚完成了第 ${compactionCount} 次上下文${reasonLabel}压缩；压缩前的完整对话与工具记录**全部永久保留**在你的个人会话档案中（当前共 ${totalHistoryTurns} 条记录${
+            preCompactionTurns > 0 ? `，其中本次压缩前 ${preCompactionTurns} 条` : ''
+          }）。`,
+          `当你需要核对被压缩前的某句原话、具体数字、线索细节或前团约定时，请直接调用只读工具 \`search_my_history(query, scope="before_compaction")\` 检索编号，再调用 \`read_my_history(aroundIndex=<编号>)\` 精读原文。`,
+        ].join('\n');
+        void managed.session
+          .sendCustomMessage(
+            {
+              customType: 'trpg_compaction_history_hint',
+              content: historyHint,
+              display: true,
+              details: {
+                compactionCount,
+                totalHistoryTurns,
+                preCompactionTurns,
+                compactedAt: nowIso,
+              },
+            },
+            { triggerTurn: false }
+          )
+          .catch(() => {});
+      }
+
+      let sysBody: string;
+      let noticeText: string;
+      if (ev.errorMessage || ev.aborted) {
+        const failDetail = ev.aborted
+          ? '已被中止'
+          : ev.errorMessage?.slice(0, 120) || '未知错误';
+        sysBody = `「${agent.name}」的上下文${reasonLabel}压缩未完成（${failDetail}）。`;
+        noticeText = `⚠️ 「${agent.name}」上下文压缩未完成`;
+      } else {
+        const rangeText =
+          beforeTokens !== undefined && afterTokens !== undefined
+            ? `：上下文由 **${formatCompactTokens(beforeTokens)}** 压缩至 **${formatCompactTokens(afterTokens)}** tokens${
+                beforeTokens > 0 && afterTokens < beforeTokens
+                  ? `（释放 ${Math.round(((beforeTokens - afterTokens) / beforeTokens) * 100)}%）`
+                  : ''
+              }`
+            : beforeTokens !== undefined
+              ? `（压缩前 **${formatCompactTokens(beforeTokens)}** tokens）`
+              : '';
+        const archiveNote =
+          totalHistoryTurns > 0
+            ? `完整历史原文（共 ${totalHistoryTurns} 条）永久保留，该成员可随时自主检索回读压缩前内容；`
+            : '完整历史原文永久保留，该成员可随时自主检索回读；';
+        sysBody = `「${agent.name}」已完成第 ${compactionCount} 次上下文${reasonLabel}压缩${rangeText}。${archiveNote}稳定前缀（AGENTS.md / RULES.md）与 Hindsight 长期记忆保持完整。`;
+        noticeText = `🗜️ 「${agent.name}」已完成上下文${reasonLabel}压缩`;
+      }
+
+      const sysMsg: TableMessage = {
+        id: `sys-compact-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        channel: targetChannelId,
+        authorId: 'system-context-compaction',
+        authorName: '系统提示',
+        authorKind: 'system',
+        roleHint: '上下文压缩',
+        timestamp: nowTime(),
+        body: sysBody,
+      };
+      fresh.tableMessages.push(sysMsg);
+      this.host.saveCampaign(managed.projectId, fresh);
+      this.host.broadcastCampaign(fresh, {
+        text: noticeText,
+        targetTab: 'table',
       });
     } else if (ev.type === 'agent_settled') {
       managed.activeToolName = null;

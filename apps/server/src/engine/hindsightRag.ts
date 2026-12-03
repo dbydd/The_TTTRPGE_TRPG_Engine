@@ -8,6 +8,7 @@ import type {
   PiAgentProfile,
   PuppetCard,
 } from '../types';
+import { getSharedAgentHindsightBankId } from './sharedAgentVault';
 
 function sanitizeBankPart(raw: string): string {
   return (
@@ -93,7 +94,14 @@ export async function clearProjectHindsightBanks(camp: CampaignSnapshot): Promis
   return cleared;
 }
 
-export function getAgentPrivateBankId(projectId: string, agentId: string): string {
+export function getAgentPrivateBankId(
+  projectId: string,
+  agentId: string,
+  agent?: Pick<PiAgentProfile, 'sharedRef'>
+): string {
+  if (agent?.sharedRef?.sharedId && agent.sharedRef.syncMemoryBank !== false) {
+    return getSharedAgentHindsightBankId(agent.sharedRef.sharedId);
+  }
   return `tttrpge-${sanitizeBankPart(projectId)}-agent-${sanitizeBankPart(agentId)}`;
 }
 
@@ -116,7 +124,9 @@ export function resolveEffectiveHindsightConfig(
     decisionRouting: hs.decisionRouting !== false,
     autoRetain: hs.autoRetain !== false,
     recallBudget: hs.recallBudget || 'mid',
-    maxRecallTokens: hs.maxRecallTokens || 800,
+    ...(typeof hs.maxRecallTokens === 'number' && hs.maxRecallTokens > 0
+      ? { maxRecallTokens: Math.round(hs.maxRecallTokens) }
+      : {}),
   };
 }
 
@@ -160,7 +170,7 @@ export function buildAgentHindsightExtension(params: {
   if (!hs) return null;
 
   const isKp = agent.kind === 'kp';
-  const privateBankId = getAgentPrivateBankId(camp.id, agent.id);
+  const privateBankId = getAgentPrivateBankId(camp.id, agent.id, agent);
   const publicBankId = getPublicBankId(camp.id);
   const useDecision = Boolean(hs.decisionRouting);
   const systemOne = buildSystemOneBlock(camp, useDecision);
@@ -218,8 +228,12 @@ export function buildAgentHindsightExtension(params: {
       mode: systemOne.enabled ? 'decision' : 'auto',
       bankMode: systemOne.enabled ? 'decision' : 'fixed',
       budget: hs.recallBudget || 'mid',
-      maxTokens: hs.maxRecallTokens || 800,
-      userMaxTokens: Math.round((hs.maxRecallTokens || 800) * 0.6),
+      ...(hs.maxRecallTokens
+        ? {
+            maxTokens: hs.maxRecallTokens,
+            userMaxTokens: Math.round(hs.maxRecallTokens * 0.6),
+          }
+        : {}),
       topK: 8,
       roles: ['user', 'assistant'],
       contextTurns: 3,
@@ -343,8 +357,12 @@ export function buildPuppetHindsightExtension(params: {
       mode: systemOne.enabled ? 'decision' : 'auto',
       bankMode: systemOne.enabled ? 'decision' : 'fixed',
       budget: hs.recallBudget || 'low',
-      maxTokens: Math.min(600, hs.maxRecallTokens || 600),
-      userMaxTokens: 350,
+      ...(hs.maxRecallTokens
+        ? {
+            maxTokens: hs.maxRecallTokens,
+            userMaxTokens: Math.round(hs.maxRecallTokens * 0.6),
+          }
+        : {}),
       topK: 6,
       roles: ['user', 'assistant'],
       contextTurns: 2,

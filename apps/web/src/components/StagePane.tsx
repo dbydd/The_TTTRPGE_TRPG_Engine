@@ -3,15 +3,18 @@ import {
   ChevronLeft,
   ChevronRight,
   Eye,
+  LayoutGrid,
   Loader2,
   RotateCw,
   Send,
   Sparkles,
   Square,
+  X,
 } from 'lucide-react';
 import {
   deriveStageViewState,
   useAppSelector,
+  useCanvasViewModel,
   useStageViewModel,
   useWorkspaceViewModel,
 } from '../viewmodels';
@@ -19,13 +22,18 @@ import { RichMarkdown } from './RichMarkdown';
 
 export const StagePane: React.FC = () => {
   const stageVM = useStageViewModel();
+  const canvasVM = useCanvasViewModel();
   const workspaceVM = useWorkspaceViewModel();
   const state = useAppSelector((s) => ({
     campaign: s.campaign,
     userRole: s.userRole,
     controlMode: s.controlMode,
     isBusy: s.isBusy,
+    stagePlayMode: s.stagePlayMode,
+    stageAutoPlaying: s.stageAutoPlaying,
+    stageAutoBeatCount: s.stageAutoBeatCount,
     highlightedStageId: s.highlightedStageId,
+    roundNewStageEntryIds: s.roundNewStageEntryIds,
   }));
 
   const [draft, setDraft] = useState('');
@@ -103,9 +111,27 @@ export const StagePane: React.FC = () => {
 
   if (!state.campaign) return null;
 
-  const { campaign, userRole, controlMode, isBusy, highlightedStageId } = state;
+  const {
+    campaign,
+    userRole,
+    controlMode,
+    isBusy,
+    stagePlayMode,
+    stageAutoPlaying,
+    stageAutoBeatCount,
+    highlightedStageId,
+  } = state;
   const puppets = campaign.puppets;
   const view = deriveStageViewState(state, draft, kpTargetId);
+
+  const stagePlayLabel =
+    stagePlayMode === 'single'
+      ? '演 1 拍'
+      : stagePlayMode === 'multi_8'
+        ? '连演 8 拍'
+        : stagePlayMode === 'continuous'
+          ? '持续顺演'
+          : '连演 4 拍';
 
   const handleSend = () => {
     if (!view.canSubmit) return;
@@ -123,10 +149,48 @@ export const StagePane: React.FC = () => {
     }
   };
 
+  const roundNewStageIds = state.roundNewStageEntryIds;
+  const roundNewStageSet = new Set(roundNewStageIds);
+
+  const jumpToFirstNewStageEntry = () => {
+    const firstId = roundNewStageIds[0];
+    if (!firstId) return;
+    const el = document.getElementById(`stage-entry-${firstId}`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
   return (
     <section className="pane pane-stage" aria-label="人偶舞台区">
       <header className="pane-header">
-        <h2 className="pane-title">人偶舞台区</h2>
+        <div className="pane-title-group">
+          <h2 className="pane-title">人偶舞台区</h2>
+          {roundNewStageIds.length > 0 && (
+            <div
+              className="round-new-pill is-stage"
+              role="status"
+              aria-label={`当前轮新增 ${roundNewStageIds.length} 段演出`}
+            >
+              <button
+                type="button"
+                className="round-new-pill-jump"
+                onClick={jumpToFirstNewStageEntry}
+                title="点击定位到当前轮第一段新演出"
+              >
+                <span className="round-new-dot is-stage" aria-hidden="true" />
+                <span>本轮 +{roundNewStageIds.length}</span>
+              </button>
+              <button
+                type="button"
+                className="round-new-pill-clear"
+                onClick={() => stageVM.clearRoundHighlights()}
+                title="清除本轮新演出高亮"
+                aria-label="清除本轮新演出高亮"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+        </div>
         {userRole === 'human_pl' ? (
           <div className="segmented" role="group" aria-label="人偶操控方式">
             {(
@@ -158,28 +222,50 @@ export const StagePane: React.FC = () => {
         <div className="scene-meta-line">
           <span className="scene-location">{campaign.currentLocation}</span>
           <span className="tabular">{campaign.currentTime}</span>
-          {isBusy ? (
-            <button
-              type="button"
-              className="btn-text bridge-link"
-              onClick={() => void stageVM.stopStageCascade()}
-              title="中止本轮后续人偶顺演"
-            >
-              <Square size={12} />
-              停止顺演
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn-text bridge-link"
-              onClick={() => void stageVM.runSequentialStage()}
-              disabled={isBusy}
-              title="由 System One 承接最新 KP 公告/舞台剧情，按顺序调度包括我方在内的在场人偶依次接戏"
-            >
-              <Sparkles size={13} />
-              顺演一轮
-            </button>
-          )}
+          <div className="stage-play-controls" role="group" aria-label="人偶舞台顺演控制">
+            {isBusy || stageAutoPlaying ? (
+              <button
+                type="button"
+                className="btn-text bridge-link"
+                onClick={() => void stageVM.stopStageCascade()}
+                title="立刻中止后续人偶顺演"
+              >
+                <Square size={12} />
+                {stageAutoPlaying && stageAutoBeatCount > 0
+                  ? `停止顺演 (已演${stageAutoBeatCount}拍)`
+                  : '停止顺演'}
+              </button>
+            ) : (
+              <>
+                <select
+                  className="stage-mode-select"
+                  aria-label="舞台顺演节奏"
+                  value={stagePlayMode}
+                  onChange={(e) =>
+                    stageVM.setStagePlayMode(
+                      e.target.value as 'single' | 'multi_4' | 'multi_8' | 'continuous'
+                    )
+                  }
+                  title="选择人偶多轮对戏拍数或持续自由顺演（允许角色往返接戏）"
+                >
+                  <option value="single">1 拍</option>
+                  <option value="multi_4">4 拍</option>
+                  <option value="multi_8">8 拍</option>
+                  <option value="continuous">持续</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn-text bridge-link"
+                  onClick={() => void stageVM.runSequentialStage({ mode: stagePlayMode })}
+                  disabled={isBusy}
+                  title="调度在场人偶多轮往返接戏对演（支持 1/4/8 拍或持续顺演直到手动停止）"
+                >
+                  <Sparkles size={13} />
+                  {stagePlayLabel}
+                </button>
+              </>
+            )}
+          </div>
         </div>
         <div className="puppet-cast-bar" aria-label="在场人偶列表">
           {puppets.map((p) => {
@@ -222,6 +308,7 @@ export const StagePane: React.FC = () => {
           {entries.map((entry) => {
             const activeText = entry.swipes[entry.activeSwipe] ?? '';
             const isHighlighted = highlightedStageId === entry.id;
+            const isRoundNew = roundNewStageSet.has(entry.id);
             const totalSwipes = entry.swipes.length;
             const puppet = puppets.find((p) => p.id === entry.speakerId);
             const avatarUrl = entry.speakerAvatarUrl || puppet?.avatarUrl;
@@ -232,7 +319,7 @@ export const StagePane: React.FC = () => {
                 id={`stage-entry-${entry.id}`}
                 className={`stage-entry ${entry.speakerKind === 'narrator' ? 'is-narrator' : ''} ${
                   isHighlighted ? 'is-highlighted' : ''
-                }`}
+                } ${isRoundNew ? 'is-round-new' : ''}`}
               >
                 <div className="stage-entry-row">
                   {entry.speakerKind !== 'narrator' && avatarUrl && (
@@ -253,6 +340,17 @@ export const StagePane: React.FC = () => {
                   <div className="stage-entry-main">
                     <div className="stage-entry-head">
                       <div className="stage-speaker-group">
+                        {isRoundNew && (
+                          <button
+                            type="button"
+                            className="round-new-dot-btn"
+                            onClick={() => stageVM.dismissEntryHighlight(entry.id)}
+                            title="当前轮新演出（点击清除此圆点）"
+                            aria-label="当前轮新演出，点击清除"
+                          >
+                            <span className="round-new-dot is-stage" aria-hidden="true" />
+                          </button>
+                        )}
                         <span className="stage-speaker">{entry.speakerName}</span>
                         {entry.outfitName && (
                           <span className="stage-speaker-meta">造型：{entry.outfitName}</span>
@@ -317,6 +415,32 @@ export const StagePane: React.FC = () => {
                             重演
                           </button>
                         )}
+                        {campaign.widgets.length > 0 && userRole !== 'spectator' && (
+                          <button
+                            type="button"
+                            className="btn-text"
+                            onClick={() =>
+                              void canvasVM.dispatchToWidget({
+                                targetWidgetId: campaign.activeWidgetId || '*',
+                                eventType: 'stage_entry_push',
+                                sourcePane: 'stage',
+                                sourceLabel: entry.speakerName,
+                                payload: {
+                                  entryId: entry.id,
+                                  speakerId: entry.speakerId,
+                                  speakerName: entry.speakerName,
+                                  speakerKind: entry.speakerKind,
+                                  location: entry.location,
+                                  text: activeText,
+                                },
+                              })
+                            }
+                            title="将本段舞台演出作为结构化事件推往右侧当前自定义画布"
+                          >
+                            <LayoutGrid size={13} />
+                            推往画布
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn-text"
@@ -350,17 +474,47 @@ export const StagePane: React.FC = () => {
         <div className="composer">
           <div className="composer-row">
             <span className="stage-speaker-meta">
-              观战视角：可触发人偶自由对戏或切回人类 PL @KP 推进
+              观战视角：可选择多轮/持续顺演观看人偶自由对戏，或切回人类 PL 参与推进
             </span>
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() => void stageVM.runSequentialStage()}
-              disabled={isBusy}
-            >
-              <Sparkles size={14} />
-              {isBusy ? '顺演中' : '顺演一轮'}
-            </button>
+            <div className="stage-play-controls">
+              {isBusy || stageAutoPlaying ? (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => void stageVM.stopStageCascade()}
+                >
+                  <Square size={13} />
+                  {stageAutoBeatCount > 0 ? `停止顺演 (${stageAutoBeatCount}拍)` : '停止顺演'}
+                </button>
+              ) : (
+                <>
+                  <select
+                    className="stage-mode-select"
+                    aria-label="观战顺演节奏"
+                    value={stagePlayMode}
+                    onChange={(e) =>
+                      stageVM.setStagePlayMode(
+                        e.target.value as 'single' | 'multi_4' | 'multi_8' | 'continuous'
+                      )
+                    }
+                  >
+                    <option value="single">1 拍</option>
+                    <option value="multi_4">4 拍</option>
+                    <option value="multi_8">8 拍</option>
+                    <option value="continuous">持续</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => void stageVM.runSequentialStage({ mode: stagePlayMode })}
+                    disabled={isBusy}
+                  >
+                    <Sparkles size={14} />
+                    {stagePlayLabel}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       ) : (

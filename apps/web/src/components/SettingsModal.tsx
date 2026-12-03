@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PiStatusPayload } from '../models/campaignRepository';
+import { trpgApi } from '../api/client';
 import {
   PROTOCOL_LABELS,
   canonicalEndpointKey,
@@ -40,6 +41,7 @@ import type {
   DiceRulesetId,
   DiscoveredModel,
   DiscoveredProvider,
+  LlmWikiOverview,
   McpServerConfigItem,
   ModelApiProtocol,
   ModelProviderConfig,
@@ -125,10 +127,10 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: 'codemode_mcp',
-    label: 'CodeMode 与 MCP',
+    label: '沙箱、Bash 与 MCP',
     group: 'engine',
     icon: <TerminalSquare size={15} />,
-    keywords: 'codemode 沙盒 脚本 quickjs mcp 服务器 stdio http exposure',
+    keywords: 'codemode 沙盒 沙箱 bash 终端 脚本 quickjs mcp 服务器 stdio http exposure 素材库',
   },
   {
     id: 'plugins',
@@ -139,10 +141,10 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: 'storage',
-    label: '存档与存储',
+    label: '存档、知识库与共享目录',
     group: 'system',
     icon: <Database size={15} />,
-    keywords: '存储 sqlite 检查点 快照 存档 回档 重置 目录',
+    keywords: '存储 sqlite 检查点 快照 存档 回档 重置 目录 llmwiki 知识库 共享人物卡 记忆 素材库',
   },
 ];
 
@@ -345,6 +347,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [syncAllAgents, setSyncAllAgents] = useState(false);
   const [syncAllPuppets, setSyncAllPuppets] = useState(false);
 
+  // Local LLMWiki quick browser/editor state
+  const [wikiOverview, setWikiOverview] = useState<LlmWikiOverview | null>(null);
+  const [wikiLoading, setWikiLoading] = useState(false);
+  const [wikiSelectedPath, setWikiSelectedPath] = useState('');
+  const [wikiDraft, setWikiDraft] = useState('');
+  const [wikiNewPath, setWikiNewPath] = useState('');
+  const [sharedVaultCount, setSharedVaultCount] = useState<number | null>(null);
+
   const managementVM = useManagementViewModel();
   const pickerVM = useModelPickerViewModel();
   const { catalog, catalogLoading } = useModelPickerSelector((s) => ({
@@ -411,12 +421,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const refreshLlmWiki = async () => {
+    setWikiLoading(true);
+    try {
+      const ov = await trpgApi.getLlmWiki();
+      setWikiOverview(ov);
+      if (ov.pages.length > 0 && (!wikiSelectedPath || !ov.pages.some((p) => p.path === wikiSelectedPath))) {
+        const first = ov.pages[0].path;
+        setWikiSelectedPath(first);
+        const page = await trpgApi.readLlmWikiPage(first);
+        setWikiDraft(page.content);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setWikiLoading(false);
+    }
+  };
+
+  const refreshSharedVaultCount = async () => {
+    try {
+      const res = await managementVM.listSharedAgents(cfg.sharedAgentsDir || undefined);
+      setSharedVaultCount(res.agents.length);
+    } catch {
+      setSharedVaultCount(null);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'plugins' || activeTab === 'hindsight') {
       void refreshPiStatus();
     }
     if (activeTab === 'models' || activeTab === 'system_one') {
       void pickerVM.loadCatalog(false);
+    }
+    if (activeTab === 'storage') {
+      void refreshLlmWiki();
+      void refreshSharedVaultCount();
     }
   }, [activeTab, activeProjectId, pickerVM]);
 
@@ -668,7 +709,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     decisionRouting: true,
     autoRetain: true,
     recallBudget: 'mid' as const,
-    maxRecallTokens: 800,
   };
 
   const s1 = cfg.systemOne || {
@@ -1658,20 +1698,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             ]}
                           />
                         </SettingRow>
-                        <SettingRow label="单轮召回 Token 上限" desc="无痕 Ephemeral 注入预算（不写入 .jsonl）。">
+                        <SettingRow label="单轮召回 Token 上限" desc="无痕 Ephemeral 注入预算（留空沿用 Hindsight 上游默认配置）。">
                           <input
                             className="s-input is-num"
                             type="number"
-                            min={200}
-                            max={4000}
+                            min={100}
                             step={100}
-                            value={hs.maxRecallTokens || 800}
+                            placeholder="上游默认"
+                            value={hs.maxRecallTokens ?? ''}
                             onChange={(e) =>
                               setCfg({
                                 ...cfg,
                                 hindsight: {
                                   ...hs,
-                                  maxRecallTokens: Number(e.target.value) || 800,
+                                  maxRecallTokens: e.target.value ? Number(e.target.value) : undefined,
                                 },
                               })
                             }
@@ -1709,17 +1749,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </>
                 )}
 
-                {/* 5. CodeMode 与 MCP */}
+                {/* 5. 沙箱、Bash 与 MCP */}
                 {activeTab === 'codemode_mcp' && (
                   <>
                     <div className="s-section">
                       <div className="s-section-head">
-                        <h4 className="s-section-title">Pi 原生 CodeMode（QuickJS-WASI 安全沙盒）</h4>
+                        <h4 className="s-section-title">全局执行沙箱与 Bash 终端策略（支持单 Agent 单独覆写）</h4>
                       </div>
                       <div className="s-card">
                         <SettingRow
-                          label="全局 CodeMode 模式"
-                          desc="允许 Agent 编写沙盒 JS 脚本批量编排工具、统计线索并调用 MCP（目录权限拦截依然严格生效）。"
+                          label="全局 CodeMode 沙箱（QuickJS-WASI）"
+                          desc="允许 Agent 编写沙盒 JS 脚本批量编排工具、统计线索并调用 MCP（可在「成员与独立模型」中对单个 Agent 覆写开启/关闭）。"
                         >
                           <SegmentedControl<'off' | 'on' | 'only'>
                             value={codemodeVal}
@@ -1736,6 +1776,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               { value: 'off', label: '关闭' },
                             ]}
                           />
+                        </SettingRow>
+                        <SettingRow
+                          label="全局 Bash 终端执行（高权限开关）"
+                          desc="默认关闭。开启后所有未单独禁用的 Agent 可调用原生 bash 工具；也可保持全局关闭，仅在某个 Agent 工作台中单独启用。无论是否开启，宿主机均拦截凭据、SQLite 与跨角色密档。"
+                        >
+                          <ToggleSwitch
+                            checked={Boolean(cfg.bashEnabled)}
+                            onChange={(v) => setCfg({ ...cfg, bashEnabled: v })}
+                            ariaLabel="全局启用 Bash 终端"
+                          />
+                        </SettingRow>
+                        <SettingRow
+                          label="Agent / MCP 生图素材库路径"
+                          desc={
+                            storage?.assetsUploadsDir
+                              ? `相对路径：assets/uploads/ · 宿主机绝对路径：${storage.assetsUploadsDir}（所有 Agent 均有权写入图片；外部 MCP 生图落盘到此目录或直接返回图像块时，都会自动收录进素材库）。`
+                              : '相对路径：assets/uploads/（所有 Agent 与 MCP 生图落盘或返回图像块均自动收录进素材库）。'
+                          }
+                        >
+                          <span className="s-status-pill is-ok">自动收录</span>
                         </SettingRow>
                       </div>
                     </div>
@@ -1856,6 +1916,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               label={`${ag.agentName} (${ag.agentId})`}
                               desc={[
                                 `CodeMode: ${ag.codemodeEnabled ? ag.codemodeMode : 'off'}`,
+                                `Bash: ${ag.bashEnabled ? 'on' : 'off'}`,
                                 `MCP: ${ag.mcpServers.filter((m) => m.enabled).length}/${ag.mcpServers.length}`,
                                 `活跃工具: ${ag.sessionActive ? ag.activeTools.length : '懒加载待唤醒'}`,
                                 ag.loadedSkills.length > 0
@@ -1894,6 +1955,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <span className="s-status-pill is-ok">实时同步</span>
                           </SettingRow>
                           <SettingRow
+                            label="共享素材库目录（assets/uploads）"
+                            desc={`${storage.assetsUploadsDir || `${storage.campaignDir}/assets/uploads`}（所有 Agent 沙箱内可读写，MCP 生图落盘或返回图像自动收录进素材库）`}
+                          >
+                            <span className="s-status-pill is-ok">自动入库</span>
+                          </SettingRow>
+                          <SettingRow
                             label="SQLite 关系库"
                             desc={`${storage.sqlitePath}（数据表：${storage.sqliteTables.join(', ')}）`}
                           >
@@ -1902,6 +1969,154 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </div>
                     )}
+
+                    {/* Local LLMWiki Knowledge Base Entry */}
+                    <div className="s-section">
+                      <div className="s-section-head">
+                        <h4 className="s-section-title">本地 LLMWiki 知识库入口</h4>
+                        <button
+                          type="button"
+                          className="s-chip-btn"
+                          onClick={() => void refreshLlmWiki()}
+                        >
+                          <RefreshCw size={12} /> {wikiLoading ? '扫描中…' : '刷新页面'}
+                        </button>
+                      </div>
+                      <div className="s-card">
+                        <SettingRow
+                          stack
+                          label="LLMWiki 知识库路径（留空默认 <project-dir>/llmwiki）"
+                          desc={`当前生效：${wikiOverview?.wikiDir || storage?.llmwikiDir || '<project-dir>/llmwiki'}（KP 与 AI 玩家均可在沙箱中读写维护 INDEX.md / LOG.md 与页面，也可指向本机已有本地 Markdown/Obsidian 知识库目录）。保存设置后生效。`}
+                        >
+                          <input
+                            className="s-input"
+                            style={{ maxWidth: 'none', width: '100%' }}
+                            value={cfg.llmwikiDir || ''}
+                            onChange={(e) =>
+                              setCfg({ ...cfg, llmwikiDir: e.target.value })
+                            }
+                            placeholder="留空使用当前项目下的 llmwiki/，或填绝对路径如 ~/Notes/my-llmwiki"
+                          />
+                        </SettingRow>
+                        <SettingRow
+                          stack
+                          label={`知识库页面浏览与快捷编辑（共 ${wikiOverview?.pageCount ?? 0} 页）`}
+                          desc="直接查看或编辑本地 llmwiki Markdown 页面，修改即时落盘。"
+                        >
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                              {(wikiOverview?.pages || []).slice(0, 14).map((p) => (
+                                <button
+                                  key={p.path}
+                                  type="button"
+                                  className={`s-chip-btn ${wikiSelectedPath === p.path ? 'is-accent' : ''}`}
+                                  onClick={async () => {
+                                    setWikiSelectedPath(p.path);
+                                    try {
+                                      const res = await trpgApi.readLlmWikiPage(p.path);
+                                      setWikiDraft(res.content);
+                                    } catch (err) {
+                                      setToast({ text: `读取失败：${String(err)}`, isError: true });
+                                    }
+                                  }}
+                                >
+                                  {p.path}
+                                </button>
+                              ))}
+                            </div>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                              <input
+                                className="s-input"
+                                style={{ minWidth: 190 }}
+                                value={wikiNewPath}
+                                onChange={(e) => setWikiNewPath(e.target.value)}
+                                placeholder="新建页面路径，如 entities/npc.md"
+                              />
+                              <button
+                                type="button"
+                                className="s-chip-btn"
+                                disabled={!wikiNewPath.trim()}
+                                onClick={async () => {
+                                  const target = wikiNewPath.trim();
+                                  const stem = target.replace(/^.*\//, '').replace(/\.md$/i, '');
+                                  try {
+                                    const res = await trpgApi.saveLlmWikiPage(
+                                      target,
+                                      `# ${stem}\n\n`
+                                    );
+                                    setWikiOverview(res.overview);
+                                    setWikiSelectedPath(res.path);
+                                    setWikiDraft(`# ${stem}\n\n`);
+                                    setWikiNewPath('');
+                                    setToast({ text: `已新建 LLMWiki 页面 ${res.path}` });
+                                  } catch (err) {
+                                    setToast({ text: `创建失败：${String(err)}`, isError: true });
+                                  }
+                                }}
+                              >
+                                <Plus size={12} /> 新建页面
+                              </button>
+                              {wikiSelectedPath && (
+                                <button
+                                  type="button"
+                                  className="s-chip-btn is-accent"
+                                  onClick={async () => {
+                                    try {
+                                      const res = await trpgApi.saveLlmWikiPage(
+                                        wikiSelectedPath,
+                                        wikiDraft
+                                      );
+                                      setWikiOverview(res.overview);
+                                      setToast({ text: `已保存知识库页面 ${res.path}` });
+                                    } catch (err) {
+                                      setToast({ text: `保存失败：${String(err)}`, isError: true });
+                                    }
+                                  }}
+                                >
+                                  <Save size={12} /> 保存 {wikiSelectedPath}
+                                </button>
+                              )}
+                            </div>
+                            {wikiSelectedPath && (
+                              <textarea
+                                className="s-textarea"
+                                style={{ minHeight: 150 }}
+                                value={wikiDraft}
+                                onChange={(e) => setWikiDraft(e.target.value)}
+                                placeholder="Markdown 知识库正文..."
+                              />
+                            )}
+                          </div>
+                        </SettingRow>
+                      </div>
+                    </div>
+
+                    {/* Device-Level Shared Agent Vault Directory */}
+                    <div className="s-section">
+                      <div className="s-section-head">
+                        <h4 className="s-section-title">本机共享 Agent 人物卡与记忆目录（跨团引用）</h4>
+                        <span className="s-status-pill is-ok">
+                          {sharedVaultCount !== null ? `已收录 ${sharedVaultCount} 名共享 Agent` : '设备共享库'}
+                        </span>
+                      </div>
+                      <div className="s-card">
+                        <SettingRow
+                          stack
+                          label="共享目录路径（留空默认 ~/.tttrpge/shared-agents）"
+                          desc={`当前解析路径：${storage?.sharedAgentsDir || '~/.tttrpge/shared-agents'}。把任意 Agent 发布到此目录后，即可在其他跑团项目中以「共享引用」直接挂载，跨团实时共享 AGENTS.md、持久 Pi 会话（.pi-sessions）、工作区笔记与 Hindsight 长期记忆库。`}
+                        >
+                          <input
+                            className="s-input"
+                            style={{ maxWidth: 'none', width: '100%' }}
+                            value={cfg.sharedAgentsDir || ''}
+                            onChange={(e) =>
+                              setCfg({ ...cfg, sharedAgentsDir: e.target.value })
+                            }
+                            placeholder="留空使用 ~/.tttrpge/shared-agents，或指定如 ~/Documents/TTTRPGE-Agents"
+                          />
+                        </SettingRow>
+                      </div>
+                    </div>
 
                     <div className="s-section">
                       <div className="s-section-head">

@@ -7,6 +7,10 @@ import {
 import { ensureCampaignContextFiles } from '../engine/contextFiles';
 import type { PiPuppetHub } from '../engine/piPuppetHub';
 import type { PiSessionHub } from '../engine/piSessionHub';
+import {
+  writeThroughSharedAgentsMd,
+  writeThroughSharedWorkspaceFile,
+} from '../engine/sharedAgentVault';
 import { nowLabel } from './context';
 import type { RealtimeHub } from './realtimeHub';
 
@@ -282,6 +286,9 @@ export class ProjectWatcherService {
     let disposeKpOnly = false;
 
     const touchedWidgetIds = new Set<string>();
+    const touchedUploadImages = new Set<string>();
+    const touchedSharedAgentsMd = new Set<string>();
+    const touchedSharedWorkspace: Array<{ agentId: string; subPath: string }> = [];
 
     for (const rel of cleaned) {
       // 1. Context files -> selective Pi session invalidation (preserves .jsonl history)
@@ -303,6 +310,7 @@ export class ProjectWatcherService {
       const agentMdMatch = rel.match(/^players\/([^/]+)\/AGENTS\.md$/);
       if (agentMdMatch) {
         result.disposedAgentIds.push(agentMdMatch[1]);
+        touchedSharedAgentsMd.add(agentMdMatch[1]);
         contextFilesChanged = true;
         continue;
       }
@@ -327,7 +335,15 @@ export class ProjectWatcherService {
         continue;
       }
 
-      // 3. Campaign state JSON / workspace / assets
+      // 2.5 Auto-register images dropped into `assets/uploads/*` (by MCP tools, Bash, or users) into 素材库!
+      const uploadImgMatch = rel.match(/^assets\/uploads\/([^/]+)$/);
+      if (uploadImgMatch && /\.(png|jpe?g|webp|gif|svg)$/i.test(uploadImgMatch[1])) {
+        touchedUploadImages.add(uploadImgMatch[1]);
+        shouldReloadCampaign = true;
+        continue;
+      }
+
+      // 3. Campaign state JSON / workspace / assets / llmwiki
       if (
         rel.startsWith('puppets/') &&
         rel.endsWith('.json')
@@ -346,15 +362,21 @@ export class ProjectWatcherService {
         shouldReloadCampaign = true;
         continue;
       }
+      const wsMatch = rel.match(/^players\/([^/]+)\/workspace\/(.+)$/);
+      if (wsMatch) {
+        touchedSharedWorkspace.push({ agentId: wsMatch[1], subPath: wsMatch[2] });
+        shouldReloadCampaign = true;
+        continue;
+      }
       if (
         rel.startsWith('lore/') ||
         rel.startsWith('quests/') ||
         rel.startsWith('handouts/') ||
         rel.startsWith('map/') ||
         rel.startsWith('stickers/') ||
+        rel.startsWith('llmwiki/') ||
         rel === 'assets.json' ||
-        rel === 'project.json' ||
-        /^players\/[^/]+\/workspace\//.test(rel)
+        rel === 'project.json'
       ) {
         shouldReloadCampaign = true;
       }
@@ -364,7 +386,10 @@ export class ProjectWatcherService {
     for (const wid of touchedWidgetIds) {
       const htmlPath = path.join(store.projectDir, 'widgets', `${wid}.html`);
       const metaPath = path.join(store.projectDir, 'widgets', `${wid}.meta.json`);
-      if (!fs.existsSync(htmlPath)) continue;
+      if (!fs.existsSync(htmlPath)) {
+        knownWidgets.delete(wid);
+        continue;
+      }
 
       const isBrandNew = !knownWidgets.has(wid);
       if (!fs.existsSync(metaPath)) {
@@ -444,6 +469,59 @@ export class ProjectWatcherService {
 
     let needsSave = false;
     let notice: { text: string; targetTab: string } | undefined;
+
+    // 0. Write-through sync to Shared Agent Vault when a linked agent's AGENTS.md or workspace changed on disk
+    for (const agId of touchedSharedAgentsMd) {
+      const ag = camp.agents.find((a) => a.id === agId);
+      if (!ag?.sharedRef?.sharedId || ag.sharedRef.syncAgentsMd === false) continue;
+      const localMd = path.join(store.projectDir, 'players', ag.id, 'AGENTS.md');
+      if (fs.existsSync(localMd)) {
+        try {
+          writeThroughSharedAgentsMd(store.projectDir, camp, ag, fs.readFileSync(localMd, 'utf8'));
+        } catch {
+          // ignore sync errors
+        }
+      }
+    }
+    for (const item of touchedSharedWorkspace) {
+      const ag = camp.agents.find((a) => a.id === item.agentId);
+      if (!ag?.sharedRef?.sharedId || ag.sharedRef.syncWorkspace === false) continue;
+      const localFile = path.join(store.projectDir, 'players', ag.id, 'workspace', item.subPath);
+      if (fs.existsSync(localFile)) {
+        try {
+          writeThroughSharedWorkspaceFile(
+            store.projectDir,
+            camp,
+            ag,
+            item.subPath,
+            fs.readFileSync(localFile, 'utf8')
+          );
+        } catch {
+          // ignore sync errors
+        }
+      }
+    }
+
+    // 0.5 Auto-register newly dropped image files in `assets/uploads/*` into 素材库 (`assets.json`)
+    if (touchedUploadImages.size > 0) {
+      const actorName = options?.actorAgentId
+        ? camp.agents.find((a) => a.id === options.actorAgentId)?.name || options.actorAgentId
+        : undefined;
+      const addedAssets = store.syncUploadedImagesToAssets(camp, {
+        onlyFilenames: [...touchedUploadImages],
+        sourceLabel: actorName ? `Agent「${actorName}」` : '本地/MCP 生图',
+        extraTags: actorName ? [actorName, 'Agent生图'] : ['MCP/本地生图'],
+      });
+      if (addedAssets.length > 0) {
+        needsSave = true;
+        if (!notice) {
+          notice = {
+            text: `素材库自动收录 ${addedAssets.length} 张新图片（${addedAssets.map((a) => a.name).join('、')}）`,
+            targetTab: 'table',
+          };
+        }
+      }
+    }
 
     // 1. Hot-mount brand-new widget(s) as active widget & log to bridgeLogs
     if (result.hotMountedWidgetIds.length > 0) {

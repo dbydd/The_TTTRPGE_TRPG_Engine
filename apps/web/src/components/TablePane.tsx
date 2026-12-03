@@ -8,8 +8,10 @@ import {
   Dices,
   ExternalLink,
   ImagePlus,
+  LayoutGrid,
   Loader2,
   Map as MapIcon,
+  Minimize2,
   Plus,
   Radio,
   RotateCcw,
@@ -34,6 +36,11 @@ import {
   type MentionSuggestion,
 } from '../viewmodels';
 import { RichMarkdown } from './RichMarkdown';
+import {
+  AgentTelemetryPopover,
+  formatUsdCost,
+  getContextBarTone,
+} from './AgentTelemetryPopover';
 
 export const TablePane: React.FC = () => {
   const tableVM = useTableViewModel();
@@ -46,6 +53,7 @@ export const TablePane: React.FC = () => {
     aiPaused: s.aiPaused,
     freeChatRunning: s.freeChatRunning,
     isBusy: s.isBusy,
+    roundNewTableMessageIds: s.roundNewTableMessageIds,
   }));
 
   const [draft, setDraft] = useState('');
@@ -89,6 +97,35 @@ export const TablePane: React.FC = () => {
   const [lightboxImage, setLightboxImage] = useState<TableImageAttachment | null>(null);
   const [settingMapBg, setSettingMapBg] = useState(false);
   const chatImageInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Hover floating telemetry card for topbar agent avatars (uses fixed portal to escape roster overflow-x)
+  const [hoveredAgentPopover, setHoveredAgentPopover] = useState<{
+    agentId: string;
+    rect: DOMRect;
+  } | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
+  const cancelHoverClose = () => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  };
+
+  const openAgentHover = (agentId: string, el: HTMLElement) => {
+    cancelHoverClose();
+    setHoveredAgentPopover({ agentId, rect: el.getBoundingClientRect() });
+  };
+
+  const scheduleHoverClose = () => {
+    cancelHoverClose();
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      setHoveredAgentPopover(null);
+      hoverCloseTimerRef.current = null;
+    }, 140);
+  };
+
+  useEffect(() => () => cancelHoverClose(), []);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
@@ -487,10 +524,46 @@ export const TablePane: React.FC = () => {
     );
   };
 
+  const currentChannelNewIds = currentChannel
+    ? (state.roundNewTableMessageIds[currentChannel.id] ?? [])
+    : [];
+  const currentChannelNewSet = new Set(currentChannelNewIds);
+
+  const jumpToFirstNewTableMsg = () => {
+    const firstId = currentChannelNewIds[0];
+    if (!firstId) return;
+    const el = document.getElementById(`table-msg-${firstId}`);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
   return (
     <section className="pane pane-table" aria-label="玩家桌边聊天室">
       <header className="pane-header">
-        <h2 className="pane-title">玩家聊天室</h2>
+        <div className="pane-title-group">
+          <h2 className="pane-title">玩家聊天室</h2>
+          {currentChannel && currentChannelNewIds.length > 0 && (
+            <div className="round-new-pill" role="status" aria-label={`当前轮新增 ${currentChannelNewIds.length} 条消息`}>
+              <button
+                type="button"
+                className="round-new-pill-jump"
+                onClick={jumpToFirstNewTableMsg}
+                title="点击定位到当前轮第一条新消息"
+              >
+                <span className="round-new-dot" aria-hidden="true" />
+                <span>本轮 +{currentChannelNewIds.length}</span>
+              </button>
+              <button
+                type="button"
+                className="round-new-pill-clear"
+                onClick={() => tableVM.clearRoundHighlights(currentChannel.id)}
+                title="清除本轮新消息高亮"
+                aria-label="清除本轮新消息高亮"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+        </div>
         <button
           type="button"
           className="btn-quiet"
@@ -503,18 +576,28 @@ export const TablePane: React.FC = () => {
       </header>
 
       <div className="canvas-tabs" role="tablist" aria-label="聊天室频道">
-        {campaign.channels.map((ch) => (
-          <button
-            key={ch.id}
-            type="button"
-            role="tab"
-            className="canvas-tab"
-            aria-selected={currentChannel?.id === ch.id}
-            onClick={() => tableVM.selectChannel(ch.id)}
-          >
-            {ch.name}
-          </button>
-        ))}
+        {campaign.channels.map((ch) => {
+          const chNewCount = state.roundNewTableMessageIds[ch.id]?.length ?? 0;
+          return (
+            <button
+              key={ch.id}
+              type="button"
+              role="tab"
+              className="canvas-tab"
+              aria-selected={currentChannel?.id === ch.id}
+              onClick={() => tableVM.selectChannel(ch.id)}
+            >
+              <span>{ch.name}</span>
+              {chNewCount > 0 && (
+                <span
+                  className="round-new-dot is-inline"
+                  title={`该频道本轮新增 ${chNewCount} 条消息`}
+                  aria-label={`本轮新增 ${chNewCount} 条`}
+                />
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {currentChannel && currentChannel.kind !== 'main' && (
@@ -534,10 +617,11 @@ export const TablePane: React.FC = () => {
         </div>
       )}
 
-      {/* Agent Roster: clearly displays both player identity AND their bound character */}
-      <div className="agent-roster" aria-label="在线玩家（点击单独配置）">
+      {/* Agent Roster: clearly displays player identity, live usage bar, and hover telemetry popover */}
+      <div className="agent-roster" aria-label="在线玩家（悬停查看实时用量与缓存，点击单独配置）">
         {campaign.agents.map((ag) => {
           const isMe = ag.id === mySelfId;
+          const isAi = ag.kind !== 'human_pl';
           const isWorking =
             ag.activityState === 'thinking' ||
             ag.activityState === 'tool_calling' ||
@@ -545,14 +629,37 @@ export const TablePane: React.FC = () => {
           const isError = ag.activityState === 'error';
           const puppetLabel =
             ag.kind === 'kp' ? '' : ag.boundPuppetName ? `控 ${ag.boundPuppetName}` : '';
+          const tel = isAi ? ag.telemetry : undefined;
+          const ctxPct = tel?.contextPercent ?? null;
+          const ctxTone = getContextBarTone(ctxPct, tel?.isCompacting);
+          const barWidthPct = tel?.isCompacting
+            ? 100
+            : ctxPct !== null
+              ? Math.max(2, Math.min(100, ctxPct))
+              : tel && tel.contextTokens > 0
+                ? 14
+                : 0;
 
           return (
             <button
               key={ag.id}
               type="button"
-              className={`agent-member-btn ${isMe ? 'is-me' : ''}`}
-              onClick={() => workspaceVM.inspectAgent(ag.id)}
-              title={`配置 ${ag.name} 的个人主页、独立模型、工作区数据与自主改写`}
+              className={`agent-member-btn ${isMe ? 'is-me' : ''} ${isAi ? 'has-telemetry' : ''} ${
+                hoveredAgentPopover?.agentId === ag.id ? 'is-hovered' : ''
+              }`}
+              onClick={() => {
+                setHoveredAgentPopover(null);
+                workspaceVM.inspectAgent(ag.id);
+              }}
+              onMouseEnter={isAi ? (e) => openAgentHover(ag.id, e.currentTarget) : undefined}
+              onMouseLeave={isAi ? scheduleHoverClose : undefined}
+              onFocus={isAi ? (e) => openAgentHover(ag.id, e.currentTarget) : undefined}
+              onBlur={isAi ? scheduleHoverClose : undefined}
+              title={
+                isAi
+                  ? undefined
+                  : `配置 ${ag.name} 的个人主页与操控设定`
+              }
             >
               <img
                 className={`avatar-img avatar-xs ${isWorking ? 'avatar-working-ring' : ''}`}
@@ -566,6 +673,18 @@ export const TablePane: React.FC = () => {
               {!isMe && puppetLabel && !isWorking && (
                 <span className="agent-puppet-hint">{puppetLabel}</span>
               )}
+              {isAi && tel && (
+                <span className={`agent-mini-metrics tabular is-${ctxTone}`}>
+                  {tel.isCompacting ? (
+                    <span>压缩中</span>
+                  ) : ctxPct !== null ? (
+                    <span>{Math.round(ctxPct)}%</span>
+                  ) : null}
+                  {!isWorking && tel.totals.costUsd !== null && tel.totals.costUsd > 0 && (
+                    <span className="agent-mini-cost">{formatUsdCost(tel.totals.costUsd)}</span>
+                  )}
+                </span>
+              )}
               <span
                 className={`agent-status-text ${isWorking ? 'is-active' : isError ? 'is-error' : ''}`}
               >
@@ -573,10 +692,36 @@ export const TablePane: React.FC = () => {
                 {isError && <AlertCircle size={13} aria-hidden="true" />}
                 <span>{ag.status}</span>
               </span>
+              {isAi && (
+                <span className="agent-usage-rail" aria-hidden="true">
+                  <span
+                    className={`agent-usage-fill is-${ctxTone}`}
+                    style={{ width: `${barWidthPct}%` }}
+                  />
+                </span>
+              )}
             </button>
           );
         })}
       </div>
+
+      {hoveredAgentPopover &&
+        (() => {
+          const hoveredAg = campaign.agents.find((a) => a.id === hoveredAgentPopover.agentId);
+          if (!hoveredAg || hoveredAg.kind === 'human_pl') return null;
+          return (
+            <AgentTelemetryPopover
+              agent={hoveredAg}
+              anchorRect={hoveredAgentPopover.rect}
+              onMouseEnter={cancelHoverClose}
+              onMouseLeave={scheduleHoverClose}
+              onOpenWorkbench={(id) => {
+                setHoveredAgentPopover(null);
+                workspaceVM.inspectAgent(id);
+              }}
+            />
+          );
+        })()}
 
       {/* Live Composable Campaign Director Stack Breadcrumb (only rendered when stack is non-empty) */}
       {campaign.directorStack && campaign.directorStack.length > 0 && (
@@ -649,12 +794,26 @@ export const TablePane: React.FC = () => {
               }
             };
 
+            const isRoundNew = currentChannelNewSet.has(msg.id);
+            const isSystemNotice = msg.authorKind === 'system' && !isDiceMaiden;
+            const isCompactionNotice = msg.authorId === 'system-context-compaction';
+
             return (
               <article
                 key={msg.id}
-                className={`ooc-msg ${isDiceMaiden ? 'is-dice-maiden' : ''}`}
+                id={`table-msg-${msg.id}`}
+                className={`ooc-msg ${isDiceMaiden ? 'is-dice-maiden' : ''} ${
+                  isSystemNotice ? 'is-system-notice' : ''
+                } ${isCompactionNotice ? 'is-compaction-notice' : ''} ${
+                  isRoundNew ? 'is-round-new' : ''
+                }`}
               >
                 <div className="stage-entry-row">
+                  {isSystemNotice && (
+                    <span className="ooc-system-icon-badge" aria-hidden="true">
+                      <Minimize2 size={13} />
+                    </span>
+                  )}
                   {avatarUrl &&
                     (authorObj ? (
                       <button
@@ -682,6 +841,19 @@ export const TablePane: React.FC = () => {
                   <div className="stage-entry-main">
                     <div className="ooc-msg-head">
                       <div className="ooc-author-wrap">
+                        {isRoundNew && currentChannel && (
+                          <button
+                            type="button"
+                            className="round-new-dot-btn"
+                            onClick={() =>
+                              tableVM.dismissMessageHighlight(currentChannel.id, msg.id)
+                            }
+                            title="当前轮新消息（点击清除此圆点）"
+                            aria-label="当前轮新消息，点击清除"
+                          >
+                            <span className="round-new-dot" aria-hidden="true" />
+                          </button>
+                        )}
                         <span
                           className={`ooc-author ${
                             isDiceMaiden
@@ -698,6 +870,32 @@ export const TablePane: React.FC = () => {
                         {msg.roleHint && <span className="ooc-role-note">{msg.roleHint}</span>}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {campaign.widgets.length > 0 && userRole !== 'spectator' && (
+                          <button
+                            type="button"
+                            className="btn-text msg-retry-mini"
+                            onClick={() =>
+                              void canvasVM.dispatchToWidget({
+                                targetWidgetId: campaign.activeWidgetId || '*',
+                                eventType: 'table_message_push',
+                                sourcePane: 'table',
+                                sourceLabel: msg.authorName,
+                                payload: {
+                                  messageId: msg.id,
+                                  channel: msg.channel,
+                                  authorName: msg.authorName,
+                                  authorKind: msg.authorKind,
+                                  body: msg.body,
+                                  ...(msg.roll ? { roll: msg.roll } : {}),
+                                },
+                              })
+                            }
+                            title="将本条聊天消息作为结构化事件推往右侧当前自定义画布"
+                          >
+                            <LayoutGrid size={12} />
+                            推往画布
+                          </button>
+                        )}
                         {Boolean(msg.retryContext) && !msg.failed && (
                           <button
                             type="button"
@@ -1762,13 +1960,13 @@ export const TablePane: React.FC = () => {
                       setSettingMapBg(true);
                       try {
                         await canvasVM.updateMapBoard({ backgroundUrl: lightboxImage.url });
-                        canvasVM.setActiveTab('map');
+                        await canvasVM.installWidgetTemplate('exploration-map');
                         setLightboxImage(null);
                       } finally {
                         setSettingMapBg(false);
                       }
                     }}
-                    title="将此图片直接设为右侧探索地图的底图并切换到地图标签页"
+                    title="将此图片设为地图底图，并自动挂载/切换到右侧「探索地图」标签页"
                   >
                     <MapIcon size={13} />
                     {settingMapBg ? '挂载中...' : '设为地图底图'}

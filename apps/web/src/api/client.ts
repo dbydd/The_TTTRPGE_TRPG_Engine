@@ -11,6 +11,7 @@ import type {
   DiceDifficulty,
   DiceRulesetId,
   ExportFormat,
+  LlmWikiOverview,
   MapBoardData,
   MapPin,
   MapPinIcon,
@@ -21,10 +22,16 @@ import type {
   ModelRoutingConfig,
   PuppetControlMode,
   PuppetLLMConfig,
+  SandboxWidgetSpec,
+  SharedAgentRef,
+  SharedAgentSummary,
   StickerItem,
   StorageSummary,
   TableImageAttachment,
   UserRole,
+  WidgetEventTarget,
+  WidgetHostDispatchEvent,
+  WidgetTemplateMeta,
 } from '../types/trpg';
 
 export interface PendingCheckRequestItem {
@@ -183,7 +190,14 @@ export const trpgApi = {
       body: JSON.stringify(payload),
     }),
 
-  runFreeBanter: (payload?: { targetPuppetId?: string; maxPuppets?: number }) =>
+  runFreeBanter: (payload?: {
+    targetPuppetId?: string;
+    maxPuppets?: number;
+    maxBeats?: number;
+    allowReentry?: boolean;
+    respectEarlyEnd?: boolean;
+    continuous?: boolean;
+  }) =>
     apiJson<{ campaign: CampaignSnapshot; reactedNames?: string[] }>('/api/stage/free-banter', {
       method: 'POST',
       body: payload ? JSON.stringify(payload) : undefined,
@@ -392,6 +406,8 @@ export const trpgApi = {
       allowSelfEdit?: boolean;
       plugins?: string[];
       codemodeEnabled?: boolean | null;
+      bashEnabled?: boolean | null;
+      sharedRef?: SharedAgentRef | null;
       mcpServers?: Record<string, import('../types/trpg').McpServerConfigItem>;
     }
   ) =>
@@ -562,10 +578,78 @@ export const trpgApi = {
       body: JSON.stringify({ questId, objectiveId }),
     }),
 
-  postWidgetEvent: (widgetId: string, action: string, payload: Record<string, unknown>) =>
-    apiJson<{ campaign: CampaignSnapshot }>('/api/widgets/event', {
+  getWidgetTemplates: () =>
+    apiJson<{ templates: WidgetTemplateMeta[] }>('/api/widgets/templates'),
+
+  installWidgetTemplate: (payload: {
+    templateId: string;
+    widgetId?: string;
+    title?: string;
+    duplicate?: boolean;
+  }) =>
+    apiJson<{
+      widget: SandboxWidgetSpec;
+      alreadyInstalled?: boolean;
+      campaign: CampaignSnapshot;
+    }>('/api/widgets/install-template', {
       method: 'POST',
-      body: JSON.stringify({ widgetId, action, payload }),
+      body: JSON.stringify(payload),
+    }),
+
+  createWidget: (payload: {
+    id?: string;
+    title: string;
+    description?: string;
+    author?: string;
+    html?: string;
+  }) =>
+    apiJson<{ widget: SandboxWidgetSpec; campaign: CampaignSnapshot }>('/api/widgets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateWidget: (
+    widgetId: string,
+    patch: { title?: string; description?: string; html?: string }
+  ) =>
+    apiJson<{ widget: SandboxWidgetSpec; campaign: CampaignSnapshot }>(
+      `/api/widgets/${encodeURIComponent(widgetId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    ),
+
+  deleteWidget: (widgetId: string) =>
+    apiJson<{ campaign: CampaignSnapshot }>(`/api/widgets/${encodeURIComponent(widgetId)}`, {
+      method: 'DELETE',
+    }),
+
+  dispatchWidgetEvent: (payload: {
+    targetWidgetId?: string;
+    eventType: string;
+    sourcePane: 'table' | 'stage' | 'agent' | 'host';
+    sourceLabel?: string;
+    payload?: Record<string, unknown>;
+  }) =>
+    apiJson<{ event: WidgetHostDispatchEvent; campaign: CampaignSnapshot }>(
+      '/api/widgets/dispatch',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  postWidgetEvent: (
+    widgetId: string,
+    action: string,
+    payload: Record<string, unknown>,
+    target?: WidgetEventTarget,
+    requestId?: string
+  ) =>
+    apiJson<{ ok?: boolean; campaign: CampaignSnapshot }>('/api/widgets/event', {
+      method: 'POST',
+      body: JSON.stringify({ widgetId, action, payload, ...(target ? { target } : {}), ...(requestId ? { requestId } : {}) }),
     }),
 
   selectWidget: (widgetId: string) =>
@@ -637,6 +721,9 @@ export const trpgApi = {
         sessionActive: boolean;
         codemodeEnabled: boolean;
         codemodeMode: 'on' | 'only';
+        bashEnabled?: boolean;
+        assetsUploadsDir?: string;
+        llmwikiDir?: string;
         mcpServers: Array<{
           name: string;
           enabled: boolean;
@@ -716,4 +803,90 @@ export const trpgApi = {
     apiJson<{ campaign: CampaignSnapshot }>('/api/directors/clear', {
       method: 'POST',
     }),
+
+  // ---- Local LLMWiki Knowledge Base Entry ----
+  getLlmWiki: () => apiJson<LlmWikiOverview>('/api/llmwiki'),
+
+  readLlmWikiPage: (pagePath: string) =>
+    apiJson<{ ok: boolean; path: string; content: string; wikiDir: string }>(
+      `/api/llmwiki/page?path=${encodeURIComponent(pagePath)}`
+    ),
+
+  saveLlmWikiPage: (pagePath: string, content: string) =>
+    apiJson<{ ok: boolean; path: string; wikiDir: string; overview: LlmWikiOverview }>(
+      '/api/llmwiki/page',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ path: pagePath, content }),
+      }
+    ),
+
+  deleteLlmWikiPage: (pagePath: string) =>
+    apiJson<{ ok: boolean; path: string; wikiDir: string; overview: LlmWikiOverview }>(
+      `/api/llmwiki/page?path=${encodeURIComponent(pagePath)}`,
+      { method: 'DELETE' }
+    ),
+
+  // ---- Agent Card & Memory Export / Import + Shared Agent Vault ----
+  exportAgentBundle: (agentId: string, sharedId?: string) =>
+    apiJson<{ bundle: Record<string, unknown> }>(
+      `/api/agents/${encodeURIComponent(agentId)}/export${sharedId ? `?sharedId=${encodeURIComponent(sharedId)}` : ''}`
+    ),
+
+  importAgentBundle: (payload: {
+    bundle: Record<string, unknown>;
+    boundPuppetId?: string;
+    createPuppet?: boolean;
+  }) =>
+    apiJson<{ campaign: CampaignSnapshot }>('/api/agents/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  publishAgentToSharedVault: (
+    agentId: string,
+    payload?: { sharedId?: string; vaultDir?: string; linkAsSharedRef?: boolean }
+  ) =>
+    apiJson<{
+      sharedId: string;
+      vaultDir: string;
+      agentDir: string;
+      summary: SharedAgentSummary;
+      sharedRef?: SharedAgentRef;
+      campaign: CampaignSnapshot;
+    }>(`/api/agents/${encodeURIComponent(agentId)}/shared-vault/publish`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+
+  updateAgentSharedRef: (agentId: string, sharedRef: SharedAgentRef | null) =>
+    apiJson<{ campaign: CampaignSnapshot }>(
+      `/api/agents/${encodeURIComponent(agentId)}/shared-ref`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ sharedRef }),
+      }
+    ),
+
+  listSharedAgents: (vaultDir?: string) =>
+    apiJson<{ vaultDir: string; agents: SharedAgentSummary[] }>(
+      `/api/shared-agents${vaultDir ? `?vaultDir=${encodeURIComponent(vaultDir)}` : ''}`
+    ),
+
+  mountSharedAgent: (
+    sharedId: string,
+    payload?: {
+      mode?: 'reference' | 'copy';
+      vaultDir?: string;
+      boundPuppetId?: string;
+      createPuppet?: boolean;
+    }
+  ) =>
+    apiJson<{ campaign: CampaignSnapshot; vaultDir: string }>(
+      `/api/shared-agents/${encodeURIComponent(sharedId)}/mount`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    ),
 };

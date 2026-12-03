@@ -7,6 +7,13 @@ import type {
   PiAgentProfile,
   PuppetCard,
 } from '../types';
+import { ensureLlmWikiDirectory } from './llmWiki';
+import {
+  readSharedAgentsMd,
+  syncSharedWorkspaceIntoProject,
+  writeThroughSharedAgentsMd,
+  writeThroughSharedWorkspaceFile,
+} from './sharedAgentVault';
 
 export const CONTEXT_DIR_NAME = '.context';
 export const SYSTEM_MD_REL = `${CONTEXT_DIR_NAME}/SYSTEM.md`;
@@ -97,9 +104,10 @@ export function renderDefaultSystemMd(camp: CampaignSnapshot): string {
     `2. **自然停机与活人感**：收到桌边消息后，可先自主查资料或写笔记（\`read\`/\`grep\`/\`ls\`/\`find\`/\`write\`/\`edit\`）、导演人偶（\`direct_puppet\`，支持顺带 \`switchOutfit\` 换装），再以口语化短句调用 \`post_table_message\` 接话；**严禁复读对方刚发来的话**，不要加名字前缀，不需要插嘴时直接停止调工具即可。`,
     `3. **频道防火墙**：严格核对收到的 \`channelId\`（主桌 \`main\` / 私聊 / 群聊），绝不把私聊秘密泄漏到主桌。`,
     `4. **权威骰娘与 KP 唯一裁决权**：全桌所有检定难度设定与成败裁决由 **KP** 与 **「🎲 骰娘 · 权威判定」** 统一掌管。普通玩家没有自由掷骰权——需要过判定时在桌边 \`@KP\` 申报意图；仅当 KP 发出针对你操控角色的待检定卡时，才可调用 \`resolve_pending_check\` 结算；任何成员**绝对禁止**违背骰娘结论（如把 d100 低出成功规则下的失败口糊为 PASS）或越权替 KP 宣告环境/剧情结果。`,
-    `5. **文件系统即单一事实源（Host ACL 角色投影）**：你的工作目录位于当前跑团项目根目录，宿主机按你的角色实时实施文件权限投影与目录过滤：`,
-    `   - **按需查阅**：\`handouts/rules.json\`（规则手账）、\`map/zones.json\` 与 \`map/board.json\`（探索地图区域、底图 \`backgroundUrl\`、图钉 \`pins\`、标签 \`labels\` 与手绘标注 \`strokes\`）、已公开/已解锁的 \`lore/*.json\`、可见 \`quests/*.json\`、自己绑定人偶的只读档案目录（\`puppets/<id>/\`）与 \`widgets/\`、\`stickers/\`（未解锁世界书、暗线、其他人工作区与凭据文件在宿主机层物理不可见）。`,
-    `   - **直接写入即热同步**：推理笔记/线索表请写入 \`players/<你的id>/workspace/*.md\`；发现规则矛盾可直接 \`edit\` 修改 \`handouts/rules.json\` 标红批注；想给探索地图铺底图（如生图保存到 \`assets/uploads/<图名>.png\` 后写入 \`backgroundUrl: "/assets/uploads/<图名>.png"\`）或协作成员钉图钉、贴标签、画路线，直接编辑 \`map/board.json\`；开启自改设定时可直接编辑自己的 \`players/<你的id>/AGENTS.md\`，文件监听服务会自动实时热同步到前端画布与后续会话。`,
+    `5. **文件系统即单一事实源（Host ACL 角色投影）与双向自定义画布**：你的工作目录位于当前跑团项目根目录，宿主机按你的角色实时实施文件权限投影与目录过滤：`,
+    `   - **按需查阅与知识库**：\`handouts/rules.json\`（规则手账）、\`map/zones.json\` 与 \`map/board.json\`（探索地图区域、底图 \`backgroundUrl\`、图钉 \`pins\`、标签 \`labels\` 与手绘标注 \`strokes\`）、\`llmwiki/\`（本地 LLM Wiki 知识库入口，先读 \`llmwiki/INDEX.md\` 再按需读写页面与 \`llmwiki/LOG.md\`）、\`assets/uploads/\`（全桌共享素材库目录，Web URL 为 \`/assets/uploads/<文件名>\`）、已公开/已解锁的 \`lore/*.json\`、可见 \`quests/*.json\`、自己绑定人偶的只读档案目录（\`puppets/<id>/\`）与 \`widgets/\`、\`stickers/\`（未解锁世界书、暗线、其他人工作区与凭据文件在宿主机层物理不可见）。`,
+    `   - **个人完整会话历史回查（压缩不丢原文）**：即使上下文触发自动压缩，你本人的完整历史记录也永久保存在个人会话档案中；随时可用只读工具 \`search_my_history(query)\` 检索自己早先的发言、线索与工具记录（含压缩前及跨团前史），再用 \`read_my_history(aroundIndex / startIndex)\` 精读原文。`,
+    `   - **直接写入、MCP 生图入库与画布事件推送**：推理笔记/线索表请写入 \`players/<你的id>/workspace/*.md\` 或公共 \`llmwiki/\`；调用 MCP 生图工具时请将图片输出至 \`assets/uploads/<图名>.png\`（或直接返回图像块），引擎会自动将其收录进素材库（\`assets.json\`），随后即可用 \`post_table_message(imagePaths=["assets/uploads/<图名>.png"])\` 发图或写入 \`map/board.json\` 的 \`backgroundUrl\`；发现规则矛盾可直接 \`edit\` 修改 \`handouts/rules.json\` 标红批注；若右侧自定义画布挂载了交互组件标签页，可随时调用 \`dispatch_widget_event\` 向目标画布标签实时推送结构化事件；开启自改设定时可直接编辑自己的 \`players/<你的id>/AGENTS.md\`，文件监听服务会自动实时热同步到前端画布与后续会话。`,
   ].join('\n');
 }
 
@@ -125,7 +133,9 @@ export function renderDefaultKpSystemMd(camp: CampaignSnapshot): string {
     `   - 改角色卡/加技能/扣血/增减持物：直接 \`edit\` \`puppets/<id>.json\`（系统会自动同步到舞台人偶监听器与前端状态栏）。`,
     `   - 解锁或新增世界书：直接 \`edit\`/\`write\` \`lore/<id>.json\`（将 \`"unlocked": true\` 后立即对玩家 ACL 与舞台 RAG 生效）。`,
     `   - 推进/新建任务卡与交互地图：直接 \`edit\`/\`write\` \`quests/<id>.json\`、\`handouts/rules.json\`、\`map/zones.json\`（将某区域设为 \`"status": "current"\` 自动同步当前地点）以及 \`map/board.json\`（可挂载水墨/自定义底图 \`backgroundUrl\`、添加图钉 \`pins\`（支持 \`visibility: "kp_only"\` 暗钉）、贴标签 \`labels\` 与路线标注 \`strokes\`，落盘即实时广播至所有玩家画布）。`,
-    `   - **热生成动态画布组件**：直接 \`write\` 一份独立可交互的 HTML/JS 文件到 \`widgets/<widget-id>.html\`（包含 \`<title>\` 并用 \`window.parent.postMessage({ source: "tttrpge-widget", widgetId: "<widget-id>", action, payload }, "*")\` 回传交互），文件监听服务会自动补全 \`.meta.json\` 并将其热挂载为右侧当前画布组件！`,
+    `   - **热生成右侧可编程画布标签页（支持与聊天区/人偶区双向事件通信）**：右侧画板默认完全空白，每个预制模板或自定义组件都直接注册为顶部标签页。你只需 \`write\` 一份独立可交互的 HTML/JS 文件到 \`widgets/<widget-id>.html\`（包含 \`<title>\`），文件监听服务会自动补全 \`.meta.json\` 并将其直接注册为右侧标签页且切为当前焦点！`,
+    `     * 画布 → 左侧（聊天区/人偶区）：\`window.parent.postMessage({ source: "tttrpge-widget", widgetId: "<widget-id>", target: "table" | "stage" | "both" | "host", action: "table_send_message" | "stage_emit_event" | "stage_narrate" | "stage_direct_puppet" | ..., payload }, "*")\`。`,
+    `     * 左侧（聊天区/人偶区/Agent）→ 画布：iframe 内监听 \`window.addEventListener("message", ...)\`，当 \`e.data?.source === "tttrpge-host"\` 时实时接收 \`state_sync\`（完整快照）、\`table_message\`（聊天区增量消息）、\`stage_entry\`（人偶区增量演出）与 \`widget_event\`（来自聊天区/人偶区按钮或 Agent \`dispatch_widget_event\` 工具的结构化定向推送）。`,
     `   - 严禁触碰 \`project.json\`、\`players/*/profile.json\`、\`runtime.sqlite*\` 或 \`.checkpoints/\`（宿主机 ACL 会自动拦截）。`,
     `4. **时间线检查点（\`kp_checkpoint\`）**：在重大分岔、高危检定或团灭风险前，可随时调用 \`kp_checkpoint(action="save", label="...")\` 存档，必要时用 \`action="list"\` / \`action="restore"\` 回溯时间线与全员会话。`,
   ].join('\n');
@@ -247,6 +257,7 @@ export function ensureCampaignContextFiles(projectDir: string, camp: CampaignSna
   writeIfMissing(path.join(projectDir, KP_SYSTEM_MD_REL), renderDefaultKpSystemMd(camp));
   writeIfMissing(path.join(projectDir, RULES_MD_REL), renderDefaultRulesMd(camp));
   writeIfMissing(path.join(projectDir, STAGE_SYSTEM_MD_REL), renderDefaultStageSystemMd(camp));
+  ensureLlmWikiDirectory(projectDir, camp);
 
   for (const agent of camp.agents) {
     const agentMdPath = path.join(projectDir, 'players', agent.id, 'AGENTS.md');
@@ -337,11 +348,27 @@ export function loadAgentStablePrefixFiles(
 
   const agentRel = `players/${agent.id}/AGENTS.md`;
   const agentAbs = path.join(projectDir, agentRel);
-  const agentContent = readTextFile(agentAbs) ?? renderDefaultAgentMd(agent, camp);
+  const sharedMd = readSharedAgentsMd(projectDir, camp, agent);
+  if (sharedMd) {
+    // Keep project-local mirror updated so host `read` on `players/<id>/AGENTS.md` sees the exact same shared content
+    try {
+      const localExisting = readTextFile(agentAbs);
+      if (localExisting !== sharedMd.content) {
+        fs.mkdirSync(path.dirname(agentAbs), { recursive: true });
+        fs.writeFileSync(agentAbs, sharedMd.content, 'utf8');
+      }
+    } catch {
+      // ignore local mirror failure
+    }
+  }
+  syncSharedWorkspaceIntoProject(projectDir, camp, agent);
+  const agentContent = sharedMd?.content ?? readTextFile(agentAbs) ?? renderDefaultAgentMd(agent, camp);
   agentsFiles.push({
-    absPath: agentAbs,
+    absPath: sharedMd?.absPath || agentAbs,
     relPath: agentRel,
-    label: `AGENTS.md（${agent.name} OOC 身份卡）`,
+    label: sharedMd
+      ? `AGENTS.md（${agent.name} · 共享引用 ${agent.sharedRef?.sharedId}）`
+      : `AGENTS.md（${agent.name} OOC 身份卡）`,
     content: agentContent,
     sizeBytes: Buffer.byteLength(agentContent, 'utf8'),
   });
@@ -479,6 +506,7 @@ export function saveAgentEditableFile(params: {
     const abs = path.join(projectDir, ownAgentMd);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content, 'utf8');
+    writeThroughSharedAgentsMd(projectDir, camp, agent, content);
     return { ok: true, savedRelPath: ownAgentMd, scope: 'agent' };
   }
 
@@ -500,6 +528,7 @@ export function saveAgentEditableFile(params: {
   const wsAbs = path.join(projectDir, 'players', agent.id, 'workspace', wsSub);
   fs.mkdirSync(path.dirname(wsAbs), { recursive: true });
   fs.writeFileSync(wsAbs, content, 'utf8');
+  writeThroughSharedWorkspaceFile(projectDir, camp, agent, wsSub, content);
 
   const existing = agent.workspaceFiles.find((f) => f.path === wsRel);
   if (existing) existing.content = content;

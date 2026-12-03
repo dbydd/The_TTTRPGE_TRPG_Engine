@@ -565,12 +565,139 @@ function createMockRepo(
       record('selectWidget', widgetId);
       return { campaign: { ...baseCampaign, activeWidgetId: widgetId } };
     },
+    getWidgetTemplates: async () => {
+      record('getWidgetTemplates');
+      return {
+        templates: [
+          {
+            id: 'rules-ledger',
+            defaultWidgetId: 'rules-ledger',
+            title: '规则手账',
+            description: '规则条款模板',
+            category: 'core' as const,
+            icon: 'scroll' as const,
+          },
+          {
+            id: 'exploration-map',
+            defaultWidgetId: 'exploration-map',
+            title: '探索地图',
+            description: '交互探索地图模板',
+            category: 'core' as const,
+            icon: 'map' as const,
+          },
+        ],
+      };
+    },
+    installWidgetTemplate: async (payload: {
+      templateId: string;
+      widgetId?: string;
+      title?: string;
+      duplicate?: boolean;
+    }) => {
+      record('installWidgetTemplate', payload);
+      const id = payload.widgetId || payload.templateId;
+      const widget = {
+        id,
+        templateId: payload.templateId,
+        title: payload.title || payload.templateId,
+        author: '预制模板',
+        description: 'mounted template',
+        html: '<html><body>template</body></html>',
+      };
+      return {
+        alreadyInstalled: false,
+        widget,
+        campaign: {
+          ...baseCampaign,
+          widgets: [...baseCampaign.widgets.filter((w) => w.id !== id), widget],
+          activeWidgetId: id,
+        },
+      };
+    },
+    createWidget: async (payload: { id?: string; title: string; description?: string; html?: string }) => {
+      record('createWidget', payload);
+      const id = payload.id || 'custom-new';
+      const widget = {
+        id,
+        title: payload.title,
+        author: '用户自定义',
+        description: payload.description || '',
+        html: payload.html || '<html><body>custom</body></html>',
+      };
+      return {
+        widget,
+        campaign: {
+          ...baseCampaign,
+          widgets: [...baseCampaign.widgets, widget],
+          activeWidgetId: id,
+        },
+      };
+    },
+    updateWidget: async (widgetId: string, payload: { title?: string; description?: string; html?: string }) => {
+      record('updateWidget', widgetId, payload);
+      const updated = {
+        ...(baseCampaign.widgets.find((w) => w.id === widgetId) || {
+          id: widgetId,
+          title: widgetId,
+          author: '用户自定义',
+          description: '',
+          html: '',
+        }),
+        ...payload,
+      };
+      return {
+        widget: updated,
+        campaign: {
+          ...baseCampaign,
+          widgets: baseCampaign.widgets.map((w) => (w.id === widgetId ? updated : w)),
+          activeWidgetId: widgetId,
+        },
+      };
+    },
+    deleteWidget: async (widgetId: string) => {
+      record('deleteWidget', widgetId);
+      const remaining = baseCampaign.widgets.filter((w) => w.id !== widgetId);
+      return {
+        campaign: {
+          ...baseCampaign,
+          widgets: remaining,
+          activeWidgetId: remaining[0]?.id || '',
+        },
+      };
+    },
+    dispatchWidgetEvent: async (payload: {
+      targetWidgetId?: string;
+      eventType: string;
+      sourcePane?: 'table' | 'stage' | 'agent' | 'host';
+      sourceLabel?: string;
+      payload?: Record<string, unknown>;
+    }) => {
+      record('dispatchWidgetEvent', payload);
+      return {
+        event: {
+          id: 'wev-mock-1',
+          targetWidgetId: payload.targetWidgetId || '*',
+          eventType: payload.eventType,
+          sourcePane: payload.sourcePane || 'host',
+          sourceLabel: payload.sourceLabel || '宿主',
+          payload: payload.payload || {},
+          timestamp: '20:30',
+        },
+        campaign: baseCampaign,
+      };
+    },
     cycleWidget: async () => {
       record('cycleWidget');
       return { campaign: baseCampaign };
     },
-    postWidgetEvent: async (widgetId: string, action: string, payload: Record<string, unknown>) => {
-      record('postWidgetEvent', widgetId, action, payload);
+    postWidgetEvent: async (
+      widgetId: string,
+      action: string,
+      payload: Record<string, unknown>,
+      target?: 'table' | 'stage' | 'both' | 'host',
+      requestId?: string
+    ) => {
+      record('postWidgetEvent', widgetId, action, payload, target, requestId);
       return { campaign: baseCampaign };
     },
     updateSettings: async (patch: Parameters<CampaignRepository['updateSettings']>[0]) => {
@@ -735,6 +862,79 @@ function createMockRepo(
     clearDirectors: async () => {
       record('clearDirectors');
       return { campaign: { ...baseCampaign, directorStack: [] } };
+    },
+    getLlmWiki: async () => {
+      record('getLlmWiki');
+      return { wikiDir: '/tmp/llmwiki', isExternal: false, relLabel: 'llmwiki/', pageCount: 1, pages: [] };
+    },
+    readLlmWikiPage: async (pagePath: string) => {
+      record('readLlmWikiPage', pagePath);
+      return { ok: true, path: pagePath, content: '# Index', wikiDir: '/tmp/llmwiki' };
+    },
+    saveLlmWikiPage: async (pagePath: string, content: string) => {
+      record('saveLlmWikiPage', pagePath, content);
+      return {
+        ok: true,
+        path: pagePath,
+        wikiDir: '/tmp/llmwiki',
+        overview: { wikiDir: '/tmp/llmwiki', isExternal: false, relLabel: 'llmwiki/', pageCount: 1, pages: [] },
+      };
+    },
+    deleteLlmWikiPage: async (pagePath: string) => {
+      record('deleteLlmWikiPage', pagePath);
+      return {
+        ok: true,
+        path: pagePath,
+        wikiDir: '/tmp/llmwiki',
+        overview: { wikiDir: '/tmp/llmwiki', isExternal: false, relLabel: 'llmwiki/', pageCount: 0, pages: [] },
+      };
+    },
+    exportAgentBundle: async (agentId: string, sharedId?: string) => {
+      record('exportAgentBundle', agentId, sharedId);
+      return { bundle: { schema: 'tttrpge-agent-bundle/v1', agent: { id: agentId } } };
+    },
+    importAgentBundle: async (payload: Record<string, unknown>) => {
+      record('importAgentBundle', payload);
+      return { campaign: baseCampaign };
+    },
+    publishAgentToSharedVault: async (agentId: string, payload?: Record<string, unknown>) => {
+      record('publishAgentToSharedVault', agentId, payload);
+      return {
+        sharedId: 'shared-1',
+        vaultDir: '/tmp/shared-agents',
+        agentDir: '/tmp/shared-agents/shared-1',
+        summary: {
+          sharedId: 'shared-1',
+          dirPath: '/tmp/shared-agents/shared-1',
+          name: '阿杰',
+          kind: 'ai_pl' as const,
+          titleBadge: '共享桌友',
+          archetype: '推演型',
+          bio: '',
+          avatarUrl: '',
+          accentColor: '#44b5ad',
+          diceColor: '#dfa12b',
+          hasAgentsMd: true,
+          hasPuppetCard: false,
+          workspaceFileCount: 1,
+          memoryEntryCount: 2,
+          sharedHindsightBankId: 'tttrpge-shared-agent-shared-1',
+          updatedAt: '2026-12-03T00:00:00Z',
+        },
+        campaign: baseCampaign,
+      };
+    },
+    updateAgentSharedRef: async (agentId: string, sharedRef: unknown) => {
+      record('updateAgentSharedRef', agentId, sharedRef);
+      return { campaign: baseCampaign };
+    },
+    listSharedAgents: async (vaultDir?: string) => {
+      record('listSharedAgents', vaultDir);
+      return { vaultDir: vaultDir || '/tmp/shared-agents', agents: [] };
+    },
+    mountSharedAgent: async (sharedId: string, payload?: Record<string, unknown>) => {
+      record('mountSharedAgent', sharedId, payload);
+      return { campaign: baseCampaign, vaultDir: '/tmp/shared-agents' };
     },
     connectRealtime: (
       onSync: (ev: RealtimeSyncEvent) => void,
@@ -2191,5 +2391,203 @@ describe('Audit Remediation MVVM Persistence & Role Sync', () => {
     expect(view.mapBoard.labels).toHaveLength(1);
     expect(view.mapBoard.labels[0].color).toBe('#dfa12b');
     expect(view.allMapTags).toEqual([]);
+  });
+
+  it('stageVM supports multi-beat (1/4/8) and interruptible continuous stage playback', async () => {
+    const campaign = makeCampaign();
+    const store = createAppModelStore({ campaign });
+    let batchCount = 0;
+    let stageVM!: ReturnType<typeof createStageViewModel>;
+    const { repo, calls } = createMockRepo(campaign, {
+      runFreeBanter: async (payload) => {
+        calls.runFreeBanter = [...(calls.runFreeBanter || []), [payload]];
+        batchCount += 1;
+        if (payload?.continuous && batchCount >= 2) {
+          // Simulate user clicking Stop during continuous playback
+          void stageVM.stopStageCascade();
+        }
+        return { campaign, reactedNames: ['角色甲', '陈默'].slice(0, payload?.maxBeats ?? 2) };
+      },
+    });
+    stageVM = createStageViewModel(store, repo);
+
+    // Default play mode is multi_4
+    expect(store.getState().stagePlayMode).toBe('multi_4');
+    await stageVM.runSequentialStage();
+    expect(calls.runFreeBanter?.[0]?.[0]).toEqual({
+      maxBeats: 4,
+      allowReentry: true,
+      respectEarlyEnd: false,
+    });
+
+    stageVM.setStagePlayMode('single');
+    await stageVM.runSequentialStage();
+    expect(calls.runFreeBanter?.[1]?.[0]).toEqual({
+      maxBeats: 1,
+      allowReentry: true,
+      respectEarlyEnd: false,
+    });
+
+    stageVM.setStagePlayMode('continuous');
+    batchCount = 0;
+    await stageVM.runSequentialStage();
+    expect(batchCount).toBe(2);
+    expect(store.getState().stageAutoPlaying).toBe(false);
+    expect(store.getState().stageAutoBeatCount).toBe(4);
+  });
+
+  it('canvasVM manages preset templates, custom tabs, and bidirectional widget events cleanly', async () => {
+    const campaign = makeCampaign({ widgets: [], activeWidgetId: '' });
+    const store = createAppModelStore({ campaign });
+    const { repo, calls } = createMockRepo(campaign);
+    const tableVM = createTableViewModel(store, repo);
+    const canvasVM = createCanvasViewModel(store, repo, tableVM);
+
+    const templates = await canvasVM.loadWidgetTemplates();
+    expect(templates.map((t) => t.id)).toContain('exploration-map');
+    expect(store.getState().widgetTemplates).toHaveLength(2);
+
+    await canvasVM.installWidgetTemplate('exploration-map');
+    expect(store.getState().campaign?.activeWidgetId).toBe('exploration-map');
+    expect(store.getState().canvasTab).toBe('exploration-map');
+
+    await canvasVM.createWidget({ id: 'clue-board', title: '线索板' });
+    expect(store.getState().canvasTab).toBe('clue-board');
+
+    await canvasVM.handleWidgetEvent({
+      widgetId: 'clue-board',
+      action: 'broadcast_clue',
+      target: 'both',
+      payload: { text: '双区事件测试' },
+    });
+    expect(calls.postWidgetEvent?.[0]).toEqual([
+      'clue-board',
+      'broadcast_clue',
+      { text: '双区事件测试' },
+      'both',
+      undefined,
+    ]);
+
+    await canvasVM.dispatchToWidget({
+      targetWidgetId: 'clue-board',
+      eventType: 'table_message_push',
+      sourcePane: 'table',
+      sourceLabel: '林默',
+      payload: { body: '推往画布' },
+    });
+    expect(calls.dispatchWidgetEvent).toHaveLength(1);
+
+    await canvasVM.deleteWidget('exploration-map');
+    expect(calls.deleteWidget).toEqual([['exploration-map']]);
+  });
+
+  it('tracks current-round new messages in Table and Stage with dot highlights and clean rollover', async () => {
+    const base = makeCampaign();
+    const store = createAppModelStore({ campaign: base });
+    expect(store.getState().roundNewTableMessageIds).toEqual({});
+    expect(store.getState().roundNewStageEntryIds).toEqual([]);
+
+    const reply1 = {
+      id: 'ooc-r1-ai1',
+      channel: 'main',
+      authorId: 'pl-ai-1',
+      authorName: '阿杰',
+      authorKind: 'ai_pl' as const,
+      timestamp: '20:40',
+      body: '我去看东墙！',
+    };
+    const reply2 = {
+      id: 'ooc-r1-kp',
+      channel: 'main',
+      authorId: 'kp-core',
+      authorName: 'KP',
+      authorKind: 'kp' as const,
+      timestamp: '20:41',
+      body: '东墙后传来低沉的回响。',
+    };
+    const userEcho1 = {
+      id: 'ooc-r1-user',
+      channel: 'main',
+      authorId: 'pl-human',
+      authorName: '你',
+      authorKind: 'human_pl' as const,
+      timestamp: '20:40',
+      body: '大家查一下东墙',
+    };
+    const stageBeat1 = {
+      ...base.stageEntries[0],
+      id: 'stage-r1-1',
+      speakerName: 'KP 旁白',
+      speakerKind: 'narrator' as const,
+      swipes: ['东墙石砖微微错动。'],
+    };
+
+    const { repo } = createMockRepo(base, {
+      sendTableMessage: async () => ({
+        campaign: {
+          ...base,
+          tableMessages: [...base.tableMessages, userEcho1, reply1, reply2],
+          stageEntries: [...base.stageEntries, stageBeat1],
+        },
+      }),
+      restoreCheckpoint: async () => ({
+        campaign: {
+          ...base,
+          tableMessages: [
+            ...base.tableMessages,
+            { ...reply1, id: 'ooc-historic-restored' },
+          ],
+        },
+      }),
+    });
+
+    const tableVM = createTableViewModel(store, repo);
+    const stageVM = createStageViewModel(store, repo);
+    const managementVM = createManagementViewModel(store, repo);
+
+    // Round 1: user message stays anchor (no dot); AI replies + Stage narration light up
+    await tableVM.sendMessage('大家查一下东墙', 'main');
+    expect(store.getState().roundNewTableMessageIds['main']).toEqual([
+      'ooc-r1-ai1',
+      'ooc-r1-kp',
+    ]);
+    expect(store.getState().roundNewStageEntryIds).toEqual(['stage-r1-1']);
+
+    // Individual dot dismiss & clear work
+    tableVM.dismissMessageHighlight('main', 'ooc-r1-ai1');
+    expect(store.getState().roundNewTableMessageIds['main']).toEqual(['ooc-r1-kp']);
+
+    // Round 2 on Table: old main dots clear automatically; new round replies light up
+    // Stage does NOT receive new entries in Round 2, so its unread dot stays intact
+    const userEcho2 = {
+      ...userEcho1,
+      id: 'ooc-r2-user',
+      body: '再听一次声音',
+    };
+    const reply3 = {
+      ...reply2,
+      id: 'ooc-r2-kp',
+      body: '声音已经停了。',
+    };
+    const r2Camp = {
+      ...store.getState().campaign!,
+      tableMessages: [...store.getState().campaign!.tableMessages, userEcho2, reply3],
+    };
+    const { repo: repo2 } = createMockRepo(r2Camp, {
+      sendTableMessage: async () => ({ campaign: r2Camp }),
+    });
+    const tableVM2 = createTableViewModel(store, repo2);
+    await tableVM2.sendMessage('再听一次声音', 'main');
+    expect(store.getState().roundNewTableMessageIds['main']).toEqual(['ooc-r2-kp']);
+    expect(store.getState().roundNewStageEntryIds).toEqual(['stage-r1-1']);
+
+    // Dismissing stage dot clears it cleanly
+    stageVM.clearRoundHighlights();
+    expect(store.getState().roundNewStageEntryIds).toEqual([]);
+
+    // Restoring checkpoint re-baselines so restored messages never light up as "new"
+    await managementVM.restoreCheckpoint('ckpt-1');
+    expect(store.getState().roundNewTableMessageIds).toEqual({});
+    expect(store.getState().roundNewStageEntryIds).toEqual([]);
   });
 });

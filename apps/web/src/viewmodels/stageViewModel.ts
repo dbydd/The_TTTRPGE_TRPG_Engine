@@ -1,7 +1,19 @@
 import type { ObservableStore } from '../mvvm/observableStore';
-import { applyServerPayload, getMyBoundPuppetId, type AppModelState } from '../models/appStore';
+import {
+  applyServerPayload,
+  beginStageRound,
+  clearStageRoundHighlights,
+  dismissStageEntryHighlight,
+  getMyBoundPuppetId,
+  type AppModelState,
+} from '../models/appStore';
 import type { CampaignRepository } from '../models/campaignRepository';
-import type { PiAgentProfile, PuppetCard, PuppetControlMode } from '../types/trpg';
+import type {
+  PiAgentProfile,
+  PuppetCard,
+  PuppetControlMode,
+  StagePlayMode,
+} from '../types/trpg';
 
 export type StagePrimaryActionKind = 'wake' | 'micro_direct' | 'manual' | 'kp_narrate';
 
@@ -109,19 +121,49 @@ export function deriveStageViewState(
   };
 }
 
+export interface RunSequentialStageOptions {
+  targetPuppetId?: string;
+  mode?: StagePlayMode;
+  maxBeats?: number;
+}
+
 export interface StageViewModel {
   changeControlMode: (mode: PuppetControlMode) => Promise<void>;
+  setStagePlayMode: (mode: StagePlayMode) => void;
   submitOrWake: (draft: string, kpTargetId?: string) => Promise<boolean>;
-  runSequentialStage: (targetPuppetId?: string) => Promise<void>;
+  runSequentialStage: (targetOrOptions?: string | RunSequentialStageOptions) => Promise<void>;
   stopStageCascade: () => Promise<void>;
   swipeEntry: (entryId: string, delta: number) => Promise<void>;
   regenerateEntry: (entryId: string) => Promise<void>;
+  clearRoundHighlights: () => void;
+  dismissEntryHighlight: (entryId: string) => void;
+}
+
+const MAX_CONTINUOUS_BATCHES = 30;
+
+function beatsForMode(mode: StagePlayMode): number {
+  switch (mode) {
+    case 'single':
+      return 1;
+    case 'multi_8':
+      return 8;
+    case 'multi_4':
+    default:
+      return 4;
+  }
 }
 
 export function createStageViewModel(
   store: ObservableStore<AppModelState>,
   repo: CampaignRepository
 ): StageViewModel {
+  let stopRequested = false;
+  let activeRunGen = 0;
+
+  const setStagePlayMode = (mode: StagePlayMode): void => {
+    store.setState({ stagePlayMode: mode });
+  };
+
   const changeControlMode = async (mode: PuppetControlMode): Promise<void> => {
     store.setState({ controlMode: mode });
     try {
@@ -136,7 +178,21 @@ export function createStageViewModel(
     }
   };
 
+  const stopStageCascade = async (): Promise<void> => {
+    stopRequested = true;
+    activeRunGen += 1;
+    store.setState({ stageAutoPlaying: false });
+    try {
+      await repo.stopStageCascade();
+    } catch {
+      // ignore
+    }
+  };
+
   const submitOrWake = async (draft: string, kpTargetId = 'narrator'): Promise<boolean> => {
+    if (store.getState().stageAutoPlaying) {
+      await stopStageCascade();
+    }
     const state = store.getState();
     const view = deriveStageViewState(state, draft, kpTargetId);
     if (!view.canSubmit) return false;
@@ -150,6 +206,7 @@ export function createStageViewModel(
           ? state.controlMode
           : 'director';
 
+    beginStageRound(store);
     store.setState({ isBusy: true });
     try {
       const res = await repo.stageDirect({
@@ -172,11 +229,58 @@ export function createStageViewModel(
     }
   };
 
-  const runSequentialStage = async (targetPuppetId?: string): Promise<void> => {
-    store.setState({ isBusy: true });
+  const runSequentialStage = async (
+    targetOrOptions?: string | RunSequentialStageOptions
+  ): Promise<void> => {
+    const opts: RunSequentialStageOptions =
+      typeof targetOrOptions === 'string'
+        ? { targetPuppetId: targetOrOptions }
+        : targetOrOptions || {};
+    const mode: StagePlayMode = opts.mode || store.getState().stagePlayMode || 'multi_4';
+    const isContinuous = mode === 'continuous' && opts.maxBeats === undefined;
+
+    stopRequested = false;
+    const myGen = ++activeRunGen;
+    beginStageRound(store);
+    store.setState({
+      isBusy: true,
+      stageAutoPlaying: true,
+      stageAutoBeatCount: 0,
+    });
+
     try {
-      const res = await repo.runFreeBanter(targetPuppetId ? { targetPuppetId } : undefined);
-      store.setState({ campaign: res.campaign });
+      if (isContinuous) {
+        let totalBeats = 0;
+        for (let batch = 0; batch < MAX_CONTINUOUS_BATCHES; batch++) {
+          if (stopRequested || activeRunGen !== myGen) break;
+          const res = await repo.runFreeBanter({
+            ...(batch === 0 && opts.targetPuppetId ? { targetPuppetId: opts.targetPuppetId } : {}),
+            maxBeats: 2,
+            allowReentry: true,
+            respectEarlyEnd: false,
+            continuous: true,
+          });
+          const count = res.reactedNames?.length ?? 0;
+          totalBeats += count;
+          store.setState({ campaign: res.campaign, stageAutoBeatCount: totalBeats });
+          if (stopRequested || activeRunGen !== myGen || count === 0) break;
+        }
+      } else {
+        const maxBeats =
+          typeof opts.maxBeats === 'number' && opts.maxBeats >= 1
+            ? Math.min(20, Math.round(opts.maxBeats))
+            : beatsForMode(mode);
+        const res = await repo.runFreeBanter({
+          ...(opts.targetPuppetId ? { targetPuppetId: opts.targetPuppetId } : {}),
+          maxBeats,
+          allowReentry: true,
+          respectEarlyEnd: false,
+        });
+        store.setState({
+          campaign: res.campaign,
+          stageAutoBeatCount: res.reactedNames?.length ?? 0,
+        });
+      }
     } catch {
       try {
         const latest = await repo.getCampaign();
@@ -185,15 +289,9 @@ export function createStageViewModel(
         // ignore
       }
     } finally {
-      store.setState({ isBusy: false });
-    }
-  };
-
-  const stopStageCascade = async (): Promise<void> => {
-    try {
-      await repo.stopStageCascade();
-    } catch {
-      // ignore
+      if (activeRunGen === myGen) {
+        store.setState({ isBusy: false, stageAutoPlaying: false });
+      }
     }
   };
 
@@ -203,21 +301,39 @@ export function createStageViewModel(
   };
 
   const regenerateEntry = async (entryId: string): Promise<void> => {
+    beginStageRound(store);
     store.setState({ isBusy: true });
     try {
       const res = await repo.stageRegenerate(entryId);
-      store.setState({ campaign: res.campaign });
+      store.setState((prev) => ({
+        ...prev,
+        campaign: res.campaign,
+        roundNewStageEntryIds: prev.roundNewStageEntryIds.includes(entryId)
+          ? prev.roundNewStageEntryIds
+          : [...prev.roundNewStageEntryIds, entryId],
+      }));
     } finally {
       store.setState({ isBusy: false });
     }
   };
 
+  const clearRoundHighlights = (): void => {
+    clearStageRoundHighlights(store);
+  };
+
+  const dismissEntryHighlight = (entryId: string): void => {
+    dismissStageEntryHighlight(store, entryId);
+  };
+
   return {
     changeControlMode,
+    setStagePlayMode,
     submitOrWake,
     runSequentialStage,
     stopStageCascade,
     swipeEntry,
     regenerateEntry,
+    clearRoundHighlights,
+    dismissEntryHighlight,
   };
 }

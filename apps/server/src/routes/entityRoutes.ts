@@ -7,23 +7,39 @@ import {
   savePuppetEditableFile,
 } from '../engine/contextFiles';
 import { callSingleTurnCompletion } from '../engine/llmParams';
+import {
+  deleteLlmWikiPage,
+  listLlmWikiOverview,
+  readLlmWikiPage,
+  writeLlmWikiPage,
+} from '../engine/llmWiki';
 import { applySelfMutation, buildDemoSelfMutation } from '../engine/piAgentRuntime';
 import { isValidModelProtocol, resolveModelProtocol } from '../engine/providerProtocol';
+import {
+  exportAgentBundle,
+  importAgentBundleIntoCampaign,
+  listSharedAgents,
+  mountSharedAgentIntoCampaign,
+  publishAgentToSharedVault,
+} from '../engine/sharedAgentVault';
 import {
   mapSillyTavernToPuppet,
   parseSillyTavernPngCard,
   parseSillyTavernWorldInfo,
 } from '../engine/sillytavern';
+import { findWidgetTemplate, listWidgetTemplateMetas } from '../engine/widgetTemplates';
 import { jsonResponse, safeExtFromMime } from '../http/responses';
 import {
   buildDefaultAvatarSvg,
   getHumanAgent,
+  getHumanBoundPuppet,
   getKpAgent,
   nowLabel,
   type ServerContext,
 } from '../services/context';
 import { parseViewerRole, projectCampaignForRole } from '../services/visibilityProjection';
 import type {
+  AgentExportBundle,
   AgentLLMConfig,
   AssetCategory,
   AssetItem,
@@ -37,6 +53,12 @@ import type {
   PiAgentProfile,
   PuppetCard,
   PuppetLLMConfig,
+  SandboxWidgetSpec,
+  SharedAgentRef,
+  StageEntry,
+  TableMessage,
+  WidgetEventTarget,
+  WidgetHostDispatchEvent,
 } from '../types';
 
 export async function handleEntityRoutes(
@@ -247,6 +269,8 @@ export async function handleEntityRoutes(
       plugins?: string[];
       boundPuppetId?: string;
       codemodeEnabled?: boolean | null;
+      bashEnabled?: boolean | null;
+      sharedRef?: SharedAgentRef | null;
       mcpServers?: Record<string, McpServerConfigItem>;
     };
     const camp = store.load();
@@ -271,6 +295,19 @@ export async function handleEntityRoutes(
       delete agent.codemodeEnabled;
     } else if (typeof body.codemodeEnabled === 'boolean') {
       agent.codemodeEnabled = body.codemodeEnabled;
+    }
+    if (body.bashEnabled === null) {
+      delete agent.bashEnabled;
+    } else if (typeof body.bashEnabled === 'boolean') {
+      agent.bashEnabled = body.bashEnabled;
+    }
+    if (body.sharedRef === null) {
+      delete agent.sharedRef;
+    } else if (body.sharedRef && typeof body.sharedRef.sharedId === 'string' && body.sharedRef.sharedId.trim()) {
+      agent.sharedRef = {
+        ...body.sharedRef,
+        sharedId: body.sharedRef.sharedId.trim(),
+      };
     }
     if (body.mcpServers && typeof body.mcpServers === 'object' && !Array.isArray(body.mcpServers)) {
       agent.mcpServers = body.mcpServers;
@@ -360,7 +397,6 @@ export async function handleEntityRoutes(
         userPrompt: body.prompt || '结合最新剧情，自主更新你的名片和线索笔记。',
         temperature: 0.85,
         knobs: agent.llmConfig,
-        defaultMaxTokens: 400,
         timeoutMs: 90000,
       });
       if (completion.ok && completion.text) {
@@ -1155,40 +1191,731 @@ export async function handleEntityRoutes(
     return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
   }
 
+  // ---- Programmable Canvas Widgets: Preset Templates, Tab CRUD & Bidirectional Event Bus ----
+  const sanitizeWidgetId = (raw: string, fallbackPrefix = 'widget'): string => {
+    const slug = raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return slug || `${fallbackPrefix}-${Date.now().toString(36)}`;
+  };
+
+  if (req.method === 'GET' && pathname === '/api/widgets/templates') {
+    return jsonResponse({ templates: listWidgetTemplateMetas() });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/widgets/install-template') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可挂载画布模板' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      templateId: string;
+      widgetId?: string;
+      title?: string;
+      duplicate?: boolean;
+    };
+    const tpl = findWidgetTemplate(body.templateId || '');
+    if (!tpl) {
+      return jsonResponse({ error: `未找到预制模板：${body.templateId || '(空)'}` }, 404);
+    }
+    const camp = store.load();
+    const existingByTpl =
+      !body.duplicate && !body.widgetId
+        ? camp.widgets.find((w) => w.id === tpl.defaultWidgetId || w.templateId === tpl.id)
+        : undefined;
+    if (existingByTpl) {
+      camp.activeWidgetId = existingByTpl.id;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        widget: existingByTpl,
+        alreadyInstalled: true,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+
+    let wid = sanitizeWidgetId(body.widgetId || tpl.defaultWidgetId, tpl.defaultWidgetId);
+    if (camp.widgets.some((w) => w.id === wid)) {
+      wid = `${wid}-${Date.now().toString(36).slice(-4)}`;
+    }
+    const newWidget: SandboxWidgetSpec = {
+      id: wid,
+      title: body.title?.trim() || tpl.title,
+      author: tpl.author,
+      description: tpl.description,
+      html: tpl.renderHtml(wid),
+      templateId: tpl.id,
+    };
+    camp.widgets.push(newWidget);
+    camp.activeWidgetId = newWidget.id;
+    camp.bridgeLogs.unshift({
+      id: `blog-tpl-${Date.now().toString(36)}`,
+      time: nowLabel(),
+      direction: 'host_to_widget',
+      summary: `安装预制画布模板「${newWidget.title}」(${newWidget.id})`,
+    });
+    camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp, {
+      text: `已在右侧画布注册标签页「${newWidget.title}」`,
+      targetTab: 'canvas',
+    });
+    return jsonResponse({
+      widget: newWidget,
+      alreadyInstalled: false,
+      campaign: projectCampaignForRole(camp, viewerRole),
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/widgets') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可新建自定义画布' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      id?: string;
+      title?: string;
+      description?: string;
+      author?: string;
+      html?: string;
+    };
+    const camp = store.load();
+    let wid = sanitizeWidgetId(body.id || body.title || 'custom-widget', 'custom-widget');
+    if (camp.widgets.some((w) => w.id === wid)) {
+      wid = `${wid}-${Date.now().toString(36).slice(-4)}`;
+    }
+    const blankTpl = findWidgetTemplate('blank-canvas');
+    const title = body.title?.trim() || wid;
+    const html =
+      typeof body.html === 'string' && body.html.trim()
+        ? body.html
+        : blankTpl
+          ? blankTpl.renderHtml(wid).replace('<title>自定义画布</title>', `<title>${title}</title>`)
+          : `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"/><title>${title}</title></head><body></body></html>`;
+    const newWidget: SandboxWidgetSpec = {
+      id: wid,
+      title,
+      author: body.author?.trim() || (viewerRole === 'human_kp' ? 'KP 自定义' : '用户自定义'),
+      description:
+        body.description?.trim() ||
+        '可编程自定义画布标签页（支持双向事件消息与 widgets/*.html 热重载）。',
+      html,
+    };
+    camp.widgets.push(newWidget);
+    camp.activeWidgetId = newWidget.id;
+    camp.bridgeLogs.unshift({
+      id: `blog-new-${Date.now().toString(36)}`,
+      time: nowLabel(),
+      direction: 'host_to_widget',
+      summary: `新建自定义画布标签页「${newWidget.title}」(${newWidget.id})`,
+    });
+    camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({
+      widget: newWidget,
+      campaign: projectCampaignForRole(camp, viewerRole),
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/widgets/dispatch') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可向画布推送事件' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      targetWidgetId?: string;
+      eventType: string;
+      sourcePane?: 'table' | 'stage' | 'agent' | 'host';
+      sourceLabel?: string;
+      payload?: Record<string, unknown>;
+    };
+    const camp = store.load();
+    const ts = nowLabel();
+    const targetWidgetId = body.targetWidgetId?.trim() || camp.activeWidgetId || '*';
+    const eventType = (body.eventType || 'host_event').trim();
+    const sourcePane = body.sourcePane || 'host';
+    const sourceLabel =
+      body.sourceLabel?.trim() ||
+      (sourcePane === 'table' ? '聊天区' : sourcePane === 'stage' ? '人偶舞台区' : '宿主');
+    const payload =
+      body.payload && typeof body.payload === 'object' ? body.payload : {};
+
+    const dispatchEvent: WidgetHostDispatchEvent = {
+      id: `wev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      targetWidgetId,
+      eventType,
+      sourcePane,
+      sourceLabel,
+      payload,
+      timestamp: ts,
+    };
+    camp.bridgeLogs.unshift({
+      id: `blog-h2w-${Date.now().toString(36)}`,
+      time: ts,
+      direction: 'host_to_widget',
+      summary: `${sourceLabel} → 画布(${targetWidgetId}) 推送 ${eventType}(${JSON.stringify(payload).slice(0, 140)})`,
+    });
+    camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    ctx.realtime.broadcastWidgetEvent(dispatchEvent);
+    return jsonResponse({
+      event: dispatchEvent,
+      campaign: projectCampaignForRole(camp, viewerRole),
+    });
+  }
+
   if (req.method === 'POST' && pathname === '/api/widgets/event') {
     const store = ctx.projects.getStore();
     const body = (await req.json()) as {
       widgetId: string;
       action: string;
-      payload: Record<string, unknown>;
+      target?: WidgetEventTarget;
+      payload?: Record<string, unknown>;
+      requestId?: string;
     };
     const camp = store.load();
     const ts = nowLabel();
+    const action = String(body.action || '').trim();
+    const payload =
+      body.payload && typeof body.payload === 'object' ? body.payload : {};
     const widgetMeta = camp.widgets.find((w) => w.id === body.widgetId);
-    const widgetTitle = widgetMeta?.title || body.widgetId;
-    camp.bridgeLogs.unshift({
-      id: `blog-${Date.now()}`,
-      time: ts,
-      direction: 'widget_to_host',
-      summary: `${widgetTitle} 触发 ${body.action}(${JSON.stringify(body.payload)})`,
-    });
-    const wbMsg = {
-      id: `ooc-wb-${Date.now()}`,
-      channel: 'main',
-      authorId: 'widget-bridge',
-      authorName: `组件 · ${widgetTitle}`,
-      authorKind: 'system' as const,
-      roleHint: 'Widget Bridge 回传',
-      timestamp: ts,
-      body: `【动态组件事件】组件「${widgetTitle}」(${body.widgetId}) 回传动作 \`${body.action}\`：${JSON.stringify(body.payload)}`,
-      toolTrace: [{ tool: 'widget_bridge_recv', summary: `${widgetTitle} -> ${body.action}` }],
+    const widgetTitle = widgetMeta?.title || body.widgetId || '自定义组件';
+    const logBridge = (summary: string) => {
+      camp.bridgeLogs.unshift({
+        id: `blog-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 4)}`,
+        time: ts,
+        direction: 'widget_to_host',
+        summary,
+      });
+      camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
     };
-    camp.tableMessages.push(wbMsg);
-    store.save(camp);
-    ctx.realtime.broadcastCampaign(camp);
-    // Inject widget bridge event into KP & all channel AI members' Pi sessions so they actually observe sandbox actions!
-    await ctx.piHub.injectTableMessageToPeers(camp.id, wbMsg, { triggerTurn: false });
-    return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+
+    // ---- 1. Built-in Domain State Bridge Actions (powering Preset Templates & Custom Widgets) ----
+    if (action === 'toggle_rule_flag' && typeof payload.ruleId === 'string') {
+      camp.rules = camp.rules.map((r) =>
+        r.id === payload.ruleId ? { ...r, flagged: !r.flagged } : r
+      );
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (action === 'add_rule_clause' && typeof payload.text === 'string' && payload.text.trim()) {
+      if (viewerRole === 'spectator') {
+        return jsonResponse({ error: '观战视角不可修改规则手账' }, 403);
+      }
+      camp.rules.push({
+        id: `r-${Date.now().toString(36)}`,
+        clauseNo:
+          typeof payload.clauseNo === 'string' && payload.clauseNo.trim()
+            ? payload.clauseNo.trim().slice(0, 40)
+            : `条款 ${camp.rules.length + 1}`,
+        text: payload.text.trim().slice(0, 600),
+        flagged: Boolean(payload.flagged),
+      });
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (
+      action === 'toggle_quest_objective' &&
+      typeof payload.questId === 'string' &&
+      typeof payload.objectiveId === 'string'
+    ) {
+      camp.quests = camp.quests.map((q) => {
+        if (q.id !== payload.questId) return q;
+        const objectives = q.objectives.map((o) =>
+          o.id === payload.objectiveId ? { ...o, done: !o.done } : o
+        );
+        return {
+          ...q,
+          objectives,
+          status: objectives.every((o) => o.done) ? 'completed' : 'active',
+        };
+      });
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (action === 'advance_clock') {
+      if (viewerRole === 'spectator') {
+        return jsonResponse({ error: '观战视角不可修改剧情时钟' }, 403);
+      }
+      const nextVal =
+        typeof payload.value === 'number' && Number.isFinite(payload.value)
+          ? Math.round(payload.value)
+          : camp.clockProgress + (typeof payload.delta === 'number' ? Math.round(payload.delta) : 1);
+      camp.clockProgress = Math.max(0, Math.min(12, nextVal));
+      logBridge(`${widgetTitle} 调整剧情时钟 → ${camp.clockProgress}`);
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (action === 'update_puppet_state' && typeof payload.puppetId === 'string') {
+      if (viewerRole === 'spectator') {
+        return jsonResponse({ error: '观战视角不可修改人偶状态' }, 403);
+      }
+      const p = camp.puppets.find((x) => x.id === payload.puppetId);
+      if (p) {
+        if (typeof payload.hp === 'number' && Number.isFinite(payload.hp)) {
+          p.stateProjection.hp = Math.max(0, Math.min(p.stateProjection.hpMax, Math.round(payload.hp)));
+        }
+        if (typeof payload.cognition === 'number' && Number.isFinite(payload.cognition)) {
+          p.stateProjection.cognition = Math.max(
+            0,
+            Math.min(p.stateProjection.cognitionMax, Math.round(payload.cognition))
+          );
+        }
+        if (typeof payload.condition === 'string') {
+          p.stateProjection.condition = payload.condition.trim();
+        }
+        if (Array.isArray(payload.inventory)) {
+          p.stateProjection.inventory = payload.inventory.map((i) => String(i)).filter(Boolean);
+        }
+        store.save(camp);
+        ctx.realtime.broadcastCampaign(camp);
+      }
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (action === 'zone_move' && typeof payload.zoneId === 'string') {
+      const zone = camp.zones.find((z) => z.id === payload.zoneId);
+      if (zone) {
+        camp.zones = camp.zones.map((z) => ({
+          ...z,
+          status: z.id === zone.id ? 'current' : z.status === 'current' ? 'explored' : z.status,
+        }));
+        camp.currentLocation = zone.name.replace('（当前位置）', '').trim() || zone.name;
+        logBridge(`${widgetTitle} 移动小队位置：${camp.currentLocation}`);
+        store.save(camp);
+        ctx.realtime.broadcastCampaign(camp);
+      }
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    if (action.startsWith('map_')) {
+      if (viewerRole === 'spectator') {
+        return jsonResponse({ error: '观战视角不可修改地图' }, 403);
+      }
+      const board = normalizeMapBoard(camp.mapBoard, camp.zones, camp.title);
+      const author = mapAuthor(camp);
+      const nowIso = new Date().toISOString();
+
+      if (action === 'map_update_board') {
+        if (typeof payload.title === 'string' && payload.title.trim()) board.title = payload.title.trim();
+        if (typeof payload.backgroundUrl === 'string') board.backgroundUrl = payload.backgroundUrl.trim();
+        if (typeof payload.backgroundOpacity === 'number' && Number.isFinite(payload.backgroundOpacity)) {
+          board.backgroundOpacity = Math.max(0.1, Math.min(1, payload.backgroundOpacity));
+        }
+        if (typeof payload.showGrid === 'boolean') board.showGrid = payload.showGrid;
+        if (typeof payload.showZones === 'boolean') board.showZones = payload.showZones;
+        camp.mapBoard = board;
+      } else if (action === 'map_upload_background' && typeof payload.dataUrl === 'string') {
+        const m = payload.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+        if (m) {
+          const mime = m[1];
+          const b64 = m[2];
+          const fileNameRaw = typeof payload.fileName === 'string' ? payload.fileName : 'map.png';
+          const ext = safeExtFromMime(mime, fileNameRaw);
+          const filename = `map-bg-${Date.now().toString(36)}${ext}`;
+          const uploadsDir = store.getUploadsDir();
+          fs.writeFileSync(path.join(uploadsDir, filename), Buffer.from(b64, 'base64'));
+          const urlPath = `/assets/uploads/${filename}`;
+          board.backgroundUrl = urlPath;
+          camp.mapBoard = board;
+          camp.assets.push({
+            id: `asset-map-${Date.now().toString(36)}`,
+            name: `地图底图 · ${fileNameRaw.replace(/\.[^.]+$/, '') || filename}`,
+            category: 'scene_bg',
+            url: urlPath,
+            tags: ['地图底图'],
+            description: '通过探索地图画布上传的背景底图',
+            createdAt: nowIso,
+          });
+        }
+      } else if (action === 'map_create_pin') {
+        board.pins.push({
+          id: `pin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          x: Math.round(Number(payload.x) || 0),
+          y: Math.round(Number(payload.y) || 0),
+          label: String(payload.label || '标记点').trim().slice(0, 60),
+          note: typeof payload.note === 'string' ? payload.note.trim().slice(0, 800) : '',
+          tags: Array.isArray(payload.tags) ? payload.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+          color: typeof payload.color === 'string' && payload.color.trim() ? payload.color.trim() : '#dfa12b',
+          icon: (payload.icon as MapPinIcon) || 'pin',
+          authorId: author.id,
+          authorName: author.name,
+          authorRole: author.role,
+          visibility: viewerRole === 'human_kp' && payload.visibility === 'kp_only' ? 'kp_only' : 'all',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        camp.mapBoard = board;
+      } else if (action === 'map_delete_pin' && typeof payload.pinId === 'string') {
+        board.pins = board.pins.filter((p) => p.id !== payload.pinId);
+        camp.mapBoard = board;
+      } else if (action === 'map_create_label' && typeof payload.text === 'string' && payload.text.trim()) {
+        board.labels.push({
+          id: `lbl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          x: Math.round(Number(payload.x) || 0),
+          y: Math.round(Number(payload.y) || 0),
+          text: payload.text.trim().slice(0, 80),
+          color: typeof payload.color === 'string' && payload.color.trim() ? payload.color.trim() : '#dfa12b',
+          fontSize: 14,
+          badge: true,
+          authorId: author.id,
+          authorName: author.name,
+          visibility: viewerRole === 'human_kp' && payload.visibility === 'kp_only' ? 'kp_only' : 'all',
+          createdAt: nowIso,
+        });
+        camp.mapBoard = board;
+      } else if (action === 'map_delete_label' && typeof payload.labelId === 'string') {
+        board.labels = board.labels.filter((l) => l.id !== payload.labelId);
+        camp.mapBoard = board;
+      } else if (action === 'map_create_stroke' && Array.isArray(payload.points)) {
+        const pts = (payload.points as Array<{ x: number; y: number }>)
+          .filter((pt) => pt && Number.isFinite(Number(pt.x)) && Number.isFinite(Number(pt.y)))
+          .slice(0, 600)
+          .map((pt) => ({ x: Math.round(Number(pt.x)), y: Math.round(Number(pt.y)) }));
+        if (pts.length >= 2) {
+          board.strokes.push({
+            id: `stk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            points: pts,
+            color: typeof payload.color === 'string' && payload.color.trim() ? payload.color.trim() : '#dfa12b',
+            width: typeof payload.width === 'number' ? Math.max(1, Math.min(14, payload.width)) : 3,
+            authorId: author.id,
+            authorName: author.name,
+            visibility: viewerRole === 'human_kp' && payload.visibility === 'kp_only' ? 'kp_only' : 'all',
+            createdAt: nowIso,
+          });
+          camp.mapBoard = board;
+        }
+      } else if (action === 'map_delete_stroke') {
+        const sid = typeof payload.strokeId === 'string' ? payload.strokeId : 'last';
+        if (sid === 'last') {
+          board.strokes.pop();
+        } else if (sid === 'all') {
+          board.strokes = [];
+        } else {
+          board.strokes = board.strokes.filter((s) => s.id !== sid);
+        }
+        camp.mapBoard = board;
+      } else if (action === 'map_create_zone') {
+        camp.zones.push({
+          id: `zone-${Date.now().toString(36)}`,
+          name: String(payload.name || '新探索区域').trim().slice(0, 48),
+          x: Math.round(Number(payload.x) || 120),
+          y: Math.round(Number(payload.y) || 120),
+          w: Math.max(80, Math.round(Number(payload.w) || 160)),
+          h: Math.max(54, Math.round(Number(payload.h) || 96)),
+          status:
+            payload.status === 'current' ||
+            payload.status === 'explored' ||
+            payload.status === 'hazard' ||
+            payload.status === 'fog'
+              ? payload.status
+              : 'explored',
+          summary: String(payload.summary || '待补充区域描述。').trim(),
+          rulesHint: String(payload.rulesHint || '').trim(),
+        });
+      } else if (action === 'map_delete_zone' && typeof payload.zoneId === 'string') {
+        camp.zones = camp.zones.filter((z) => z.id !== payload.zoneId);
+      }
+
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ ok: true, campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+
+    // ---- 2. Bidirectional Messaging: Custom Widget -> Left Table Chat Area ----
+    if (action === 'table_send_message') {
+      const channelId =
+        typeof payload.channel === 'string' && payload.channel.trim()
+          ? payload.channel.trim()
+          : 'main';
+      const channelObj = camp.channels.find((c) => c.id === channelId) || camp.channels[0];
+      const text = String(payload.text ?? payload.body ?? payload.summary ?? '').trim();
+      if (!text) {
+        return jsonResponse({ ok: false, error: '消息内容不能为空' }, 400);
+      }
+      const triggerAi = Boolean(payload.triggerAi);
+      const asSystem = Boolean(payload.asSystem) || (!triggerAi && viewerRole === 'spectator');
+      const senderAgent =
+        viewerRole === 'human_kp' ? getKpAgent(camp) : getHumanAgent(camp);
+
+      const msg: TableMessage = asSystem
+        ? {
+            id: `ooc-wb-${Date.now()}`,
+            channel: channelObj.id,
+            authorId: 'widget-bridge',
+            authorName: `画布 · ${widgetTitle}`,
+            authorKind: 'system',
+            roleHint: 'Widget Bridge → 聊天区',
+            timestamp: ts,
+            body: text,
+            toolTrace: [{ tool: 'widget_bridge_recv', summary: `${widgetTitle} → 聊天区` }],
+          }
+        : {
+            id: `ooc-wb-u-${Date.now()}`,
+            channel: channelObj.id,
+            authorId: senderAgent?.id || 'pl-human',
+            authorName:
+              viewerRole === 'human_kp' ? 'KP (你)' : senderAgent?.name || '你',
+            authorAvatarUrl: senderAgent?.avatarUrl,
+            authorKind: viewerRole === 'human_kp' ? 'kp' : 'human_pl',
+            roleHint: `经由画布「${widgetTitle}」`,
+            timestamp: ts,
+            body: text,
+            isWhisper: channelObj.kind !== 'main',
+          };
+
+      logBridge(`${widgetTitle} → 聊天区(${channelObj.name})：${text.slice(0, 120)}`);
+      camp.tableMessages.push(msg);
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+
+      if (triggerAi) {
+        await ctx.table.runTableMessageReactions({
+          store,
+          camp,
+          channelObj,
+          userMsg: msg,
+          senderId: msg.authorId,
+          effectivePromptText: text,
+        });
+      } else {
+        await ctx.piHub.injectTableMessageToPeers(camp.id, msg, { triggerTurn: false });
+      }
+      return jsonResponse({
+        ok: true,
+        campaign: projectCampaignForRole(store.load(), viewerRole),
+      });
+    }
+
+    // ---- 3. Bidirectional Messaging: Custom Widget -> Left Puppet Stage Area ----
+    if (action === 'stage_direct_puppet') {
+      const targetPuppet =
+        (typeof payload.puppetId === 'string' &&
+          camp.puppets.find((p) => p.id === payload.puppetId)) ||
+        (typeof payload.puppetName === 'string' &&
+          camp.puppets.find((p) => p.name.includes(String(payload.puppetName)))) ||
+        getHumanBoundPuppet(camp) ||
+        camp.puppets[0];
+      if (!targetPuppet) {
+        return jsonResponse({ ok: false, error: '未找到可唤醒的人偶' }, 404);
+      }
+      const direction = String(payload.direction ?? payload.text ?? '').trim();
+      logBridge(
+        `${widgetTitle} → 人偶舞台唤醒「${targetPuppet.name}」${direction ? `：${direction.slice(0, 80)}` : ''}`
+      );
+      const perf = await ctx.piPuppetHub.performPuppetTurn({
+        projectId: camp.id,
+        puppet: targetPuppet,
+        direction:
+          direction ||
+          `承接画布组件「${widgetTitle}」触发的场景交互与当前舞台动态，自然做出戏内反应。`,
+        camp,
+      });
+      const entry: StageEntry = {
+        id: `stage-wb-${Date.now()}`,
+        speakerId: targetPuppet.id,
+        speakerName: targetPuppet.name,
+        speakerKind: targetPuppet.roleType === 'npc' ? 'npc' : 'pc',
+        speakerAvatarUrl: targetPuppet.avatarUrl,
+        outfitName: perf.outfitName,
+        ownerNote: `经由画布「${widgetTitle}」触发`,
+        timestamp: ts,
+        location: camp.currentLocation,
+        modelUsed: perf.modelUsed,
+        triggeredLoreIds: perf.triggeredLoreIds,
+        ephemeralDirection: direction || undefined,
+        activeSwipe: 0,
+        swipes: perf.swipes,
+      };
+      await ctx.stage.publishStageEntry({
+        camp,
+        entry,
+        excludePuppetId: targetPuppet.id,
+      });
+      return jsonResponse({
+        ok: true,
+        stageEntryId: entry.id,
+        campaign: projectCampaignForRole(store.load(), viewerRole),
+      });
+    }
+
+    if (action === 'stage_narrate') {
+      const text = String(payload.text ?? payload.narration ?? payload.summary ?? '').trim();
+      if (!text) return jsonResponse({ ok: false, error: '舞台旁白内容不能为空' }, 400);
+      if (typeof payload.location === 'string' && payload.location.trim()) {
+        camp.currentLocation = payload.location.trim();
+      }
+      if (typeof payload.advanceClock === 'number' && payload.advanceClock !== 0) {
+        camp.clockProgress = Math.max(0, Math.min(12, camp.clockProgress + Math.round(payload.advanceClock)));
+      }
+      logBridge(`${widgetTitle} → 人偶舞台发布场景：${text.slice(0, 120)}`);
+      const narrEntry: StageEntry = {
+        id: `stage-wb-narr-${Date.now()}`,
+        speakerId: `widget:${body.widgetId}`,
+        speakerName: `场景 · ${widgetTitle}`,
+        speakerKind: 'narrator',
+        timestamp: ts,
+        location: camp.currentLocation,
+        modelUsed: `Widget Bridge (${widgetTitle})`,
+        triggeredLoreIds: [],
+        activeSwipe: 0,
+        swipes: [text],
+      };
+      await ctx.stage.publishStageEntry({ camp, entry: narrEntry });
+      if (payload.wakePuppets === true) {
+        await ctx.stage.triggerStagePuppetReactions({
+          camp,
+          narrationSummary: text,
+          maxBeats: typeof payload.maxBeats === 'number' ? payload.maxBeats : 2,
+          allowReentry: false,
+          channelId: 'main',
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        stageEntryId: narrEntry.id,
+        campaign: projectCampaignForRole(store.load(), viewerRole),
+      });
+    }
+
+    if (action === 'stage_emit_event') {
+      const summary = String(
+        payload.summary ?? payload.text ?? `${widgetTitle} 触发舞台事件 ${JSON.stringify(payload)}`
+      ).trim();
+      logBridge(`${widgetTitle} → 人偶舞台事件：${summary.slice(0, 120)}`);
+      const injectedPuppets = await ctx.piPuppetHub.injectWidgetEvent(camp.id, {
+        widgetId: body.widgetId,
+        widgetTitle,
+        action,
+        summary,
+        payload,
+        targetPuppetId:
+          typeof payload.targetPuppetId === 'string' ? payload.targetPuppetId : undefined,
+      });
+      if (payload.publishBeat === true) {
+        const beatEntry: StageEntry = {
+          id: `stage-wb-ev-${Date.now()}`,
+          speakerId: `widget:${body.widgetId}`,
+          speakerName: `场景 · ${widgetTitle}`,
+          speakerKind: 'narrator',
+          timestamp: ts,
+          location: camp.currentLocation,
+          modelUsed: `Widget Bridge (${widgetTitle})`,
+          triggeredLoreIds: [],
+          activeSwipe: 0,
+          swipes: [summary],
+        };
+        await ctx.stage.publishStageEntry({ camp, entry: beatEntry });
+      } else {
+        store.save(camp);
+        ctx.realtime.broadcastCampaign(camp);
+      }
+      return jsonResponse({
+        ok: true,
+        injectedPuppets,
+        campaign: projectCampaignForRole(store.load(), viewerRole),
+      });
+    }
+
+    // ---- 4. Generic Custom Widget Event (routed by `target`: table | stage | both | host) ----
+    const target: WidgetEventTarget =
+      body.target === 'stage' ||
+      body.target === 'both' ||
+      body.target === 'host' ||
+      body.target === 'table'
+        ? body.target
+        : 'table';
+
+    const summaryText =
+      typeof payload.summary === 'string' && payload.summary.trim()
+        ? payload.summary.trim()
+        : typeof payload.text === 'string' && payload.text.trim()
+          ? payload.text.trim()
+          : `${widgetTitle} 触发 ${action}(${JSON.stringify(payload)})`;
+
+    logBridge(`${widgetTitle} [${target}] 触发 ${action}(${JSON.stringify(payload).slice(0, 140)})`);
+
+    if (target === 'stage' || target === 'both') {
+      await ctx.piPuppetHub.injectWidgetEvent(camp.id, {
+        widgetId: body.widgetId,
+        widgetTitle,
+        action,
+        summary: summaryText,
+        payload,
+      });
+      if (payload.publishBeat === true) {
+        await ctx.stage.publishStageEntry({
+          camp,
+          entry: {
+            id: `stage-wb-${Date.now()}`,
+            speakerId: `widget:${body.widgetId}`,
+            speakerName: `场景 · ${widgetTitle}`,
+            speakerKind: 'narrator',
+            timestamp: ts,
+            location: camp.currentLocation,
+            modelUsed: `Widget Bridge (${widgetTitle})`,
+            triggeredLoreIds: [],
+            activeSwipe: 0,
+            swipes: [summaryText],
+          },
+        });
+      }
+    }
+
+    if (target === 'table' || target === 'both') {
+      const channelId =
+        typeof payload.channel === 'string' && payload.channel.trim()
+          ? payload.channel.trim()
+          : 'main';
+      const channelObj = camp.channels.find((c) => c.id === channelId) || camp.channels[0];
+      const wbMsg: TableMessage = {
+        id: `ooc-wb-${Date.now()}`,
+        channel: channelObj.id,
+        authorId: 'widget-bridge',
+        authorName: `组件 · ${widgetTitle}`,
+        authorKind: 'system',
+        roleHint: 'Widget Bridge 回传',
+        timestamp: ts,
+        body: `【动态组件事件】组件「${widgetTitle}」(${body.widgetId}) 回传动作 \`${action}\`：${JSON.stringify(payload)}`,
+        toolTrace: [{ tool: 'widget_bridge_recv', summary: `${widgetTitle} -> ${action}` }],
+      };
+      camp.tableMessages.push(wbMsg);
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      if (payload.triggerAi === true) {
+        await ctx.table.runTableMessageReactions({
+          store,
+          camp,
+          channelObj,
+          userMsg: wbMsg,
+          senderId: wbMsg.authorId,
+          effectivePromptText: summaryText,
+        });
+      } else {
+        await ctx.piHub.injectTableMessageToPeers(camp.id, wbMsg, { triggerTurn: false });
+      }
+    } else {
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+    }
+
+    return jsonResponse({
+      ok: true,
+      campaign: projectCampaignForRole(store.load(), viewerRole),
+    });
   }
 
   if (req.method === 'POST' && pathname === '/api/widgets/select') {
@@ -1205,6 +1932,7 @@ export async function handleEntityRoutes(
         direction: 'host_to_widget',
         summary: `切换挂载沙箱组件：${target.title}`,
       });
+      camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
       store.save(camp);
       ctx.realtime.broadcastCampaign(camp);
     }
@@ -1224,10 +1952,265 @@ export async function handleEntityRoutes(
         direction: 'host_to_widget',
         summary: `切换挂载沙箱组件：${next.title}`,
       });
+      camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
       store.save(camp);
       ctx.realtime.broadcastCampaign(camp);
     }
     return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  const widgetItemMatch = pathname.match(/^\/api\/widgets\/([^/]+)$/);
+  if (widgetItemMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可修改或移除自定义画布' }, 403);
+    }
+    const widgetId = decodeURIComponent(widgetItemMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const idx = camp.widgets.findIndex((w) => w.id === widgetId);
+    if (idx < 0) return jsonResponse({ error: '未找到指定画布组件' }, 404);
+
+    if (req.method === 'PATCH') {
+      const body = (await req.json()) as {
+        title?: string;
+        description?: string;
+        html?: string;
+      };
+      const existing = camp.widgets[idx];
+      camp.widgets[idx] = {
+        ...existing,
+        ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+        ...(typeof body.description === 'string' ? { description: body.description.trim() } : {}),
+        ...(typeof body.html === 'string' ? { html: body.html } : {}),
+      };
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        widget: camp.widgets[idx],
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+
+    if (req.method === 'DELETE') {
+      const removed = camp.widgets[idx];
+      camp.widgets.splice(idx, 1);
+      if (camp.activeWidgetId === widgetId) {
+        camp.activeWidgetId = camp.widgets[Math.max(0, idx - 1)]?.id || camp.widgets[0]?.id || '';
+      }
+      ctx.projectWatcher?.suppressProject(camp.id, 800);
+      store.deleteWidgetFiles(widgetId);
+      camp.bridgeLogs.unshift({
+        id: `blog-del-${Date.now().toString(36)}`,
+        time: nowLabel(),
+        direction: 'host_to_widget',
+        summary: `关闭并移除画布标签页「${removed.title}」(${removed.id})`,
+      });
+      camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+    }
+  }
+
+  // ---- Local LLMWiki Knowledge Base Entry API ----
+  if (req.method === 'GET' && pathname === '/api/llmwiki') {
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    return jsonResponse(listLlmWikiOverview(store.getProjectDir(), camp));
+  }
+
+  if (pathname === '/api/llmwiki/page') {
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    if (req.method === 'GET') {
+      const pagePath = url.searchParams.get('path') || 'INDEX.md';
+      const res = readLlmWikiPage(store.getProjectDir(), camp, pagePath);
+      if (!res.ok) return jsonResponse({ error: res.error }, 404);
+      return jsonResponse(res);
+    }
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可修改本地知识库' }, 403);
+    }
+    if (req.method === 'PUT') {
+      const body = (await req.json()) as { path: string; content: string };
+      const res = writeLlmWikiPage(
+        store.getProjectDir(),
+        camp,
+        body.path || '',
+        typeof body.content === 'string' ? body.content : ''
+      );
+      if (!res.ok) return jsonResponse({ error: res.error }, 400);
+      return jsonResponse({
+        ...res,
+        overview: listLlmWikiOverview(store.getProjectDir(), camp),
+      });
+    }
+    if (req.method === 'DELETE') {
+      const pagePath = url.searchParams.get('path') || '';
+      const res = deleteLlmWikiPage(store.getProjectDir(), camp, pagePath);
+      if (!res.ok) return jsonResponse({ error: res.error }, 400);
+      return jsonResponse({
+        ...res,
+        overview: listLlmWikiOverview(store.getProjectDir(), camp),
+      });
+    }
+  }
+
+  // ---- Agent Card & Memory Export / Import + Device-Level Shared Agent Vault ----
+  const agentExportMatch = pathname.match(/^\/api\/agents\/([^/]+)\/export$/);
+  if (req.method === 'GET' && agentExportMatch) {
+    const store = ctx.projects.getStore();
+    const agentId = decodeURIComponent(agentExportMatch[1]);
+    const camp = store.load();
+    const agent = camp.agents.find((a) => a.id === agentId);
+    if (!agent) return jsonResponse({ error: '未找到玩家实例' }, 404);
+    if (viewerRole !== 'human_kp' && agent.kind === 'kp') {
+      return jsonResponse({ error: '仅 KP 视角可导出 KP 人物卡与私有记忆' }, 403);
+    }
+    const bundle = await exportAgentBundle({
+      projectDir: store.getProjectDir(),
+      camp,
+      agent,
+      sharedId: url.searchParams.get('sharedId') || undefined,
+    });
+    return jsonResponse({ bundle });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/agents/import') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可导入 Agent 人物卡' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json()) as {
+      bundle: AgentExportBundle;
+      boundPuppetId?: string;
+      createPuppet?: boolean;
+    };
+    const camp = store.load();
+    try {
+      const imported = await importAgentBundleIntoCampaign({
+        projectDir: store.getProjectDir(),
+        camp,
+        bundle: body.bundle,
+        boundPuppetId: body.boundPuppetId,
+        createPuppet: body.createPuppet,
+      });
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        agent: imported.agent,
+        puppet: imported.puppet,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+
+  const agentPublishSharedMatch = pathname.match(/^\/api\/agents\/([^/]+)\/shared-vault\/publish$/);
+  if (req.method === 'POST' && agentPublishSharedMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可发布共享人物卡' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const agentId = decodeURIComponent(agentPublishSharedMatch[1]);
+    const camp = store.load();
+    const agent = camp.agents.find((a) => a.id === agentId);
+    if (!agent) return jsonResponse({ error: '未找到玩家实例' }, 404);
+    if (viewerRole !== 'human_kp' && agent.kind === 'kp') {
+      return jsonResponse({ error: '仅 KP 视角可发布 KP 人物卡到共享目录' }, 403);
+    }
+    const body = (await req.json().catch(() => ({}))) as {
+      sharedId?: string;
+      vaultDir?: string;
+      linkAsSharedRef?: boolean;
+    };
+    try {
+      const published = await publishAgentToSharedVault({
+        projectDir: store.getProjectDir(),
+        camp,
+        agent,
+        sharedId: body.sharedId,
+        vaultDir: body.vaultDir,
+        linkAsSharedRef: body.linkAsSharedRef !== false,
+      });
+      store.save(camp);
+      ctx.piHub.disposeAgent(camp.id, agentId);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        ...published,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  }
+
+  const agentSharedRefMatch = pathname.match(/^\/api\/agents\/([^/]+)\/shared-ref$/);
+  if (req.method === 'PATCH' && agentSharedRefMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可修改共享引用' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const agentId = decodeURIComponent(agentSharedRefMatch[1]);
+    const camp = store.load();
+    const agent = camp.agents.find((a) => a.id === agentId);
+    if (!agent) return jsonResponse({ error: '未找到玩家实例' }, 404);
+    const body = (await req.json()) as { sharedRef: SharedAgentRef | null };
+    if (body.sharedRef === null) {
+      delete agent.sharedRef;
+    } else if (body.sharedRef && typeof body.sharedRef.sharedId === 'string' && body.sharedRef.sharedId.trim()) {
+      agent.sharedRef = {
+        ...body.sharedRef,
+        sharedId: body.sharedRef.sharedId.trim(),
+      };
+    }
+    store.save(camp);
+    ctx.piHub.disposeAgent(camp.id, agentId);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/shared-agents') {
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const vaultDir = url.searchParams.get('vaultDir') || undefined;
+    return jsonResponse(listSharedAgents(camp, vaultDir, store.getProjectDir()));
+  }
+
+  const mountSharedMatch = pathname.match(/^\/api\/shared-agents\/([^/]+)\/mount$/);
+  if (req.method === 'POST' && mountSharedMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可挂载共享人物卡' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const sharedId = decodeURIComponent(mountSharedMatch[1]);
+    const body = (await req.json().catch(() => ({}))) as {
+      mode?: 'reference' | 'copy';
+      vaultDir?: string;
+      boundPuppetId?: string;
+      createPuppet?: boolean;
+    };
+    const camp = store.load();
+    try {
+      const mounted = await mountSharedAgentIntoCampaign({
+        projectDir: store.getProjectDir(),
+        camp,
+        sharedId,
+        vaultDir: body.vaultDir,
+        mode: body.mode === 'copy' ? 'copy' : 'reference',
+        boundPuppetId: body.boundPuppetId,
+        createPuppet: body.createPuppet,
+      });
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        ...mounted,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
   }
 
   return null;

@@ -26,11 +26,18 @@ export async function handleStageRoutes(
     return jsonResponse({ stopped: true });
   }
 
-  // ---- Stage: Sequential Stage Continuation (System One Cast Director — includes human puppet!) ----
+  // ---- Stage: Multi-Round Sequential Stage Play (supports back-and-forth dramatic interplay!) ----
   if (req.method === 'POST' && pathname === '/api/stage/free-banter') {
     const store = ctx.projects.getStore();
     const camp = store.load();
-    let reqBody: { targetPuppetId?: string; maxPuppets?: number } = {};
+    let reqBody: {
+      targetPuppetId?: string;
+      maxPuppets?: number;
+      maxBeats?: number;
+      allowReentry?: boolean;
+      respectEarlyEnd?: boolean;
+      continuous?: boolean;
+    } = {};
     try {
       const txt = await req.text();
       if (txt.trim()) reqBody = JSON.parse(txt);
@@ -51,23 +58,28 @@ export async function handleStageRoutes(
       ? camp.puppets.find((p) => p.id === reqBody.targetPuppetId)
       : undefined;
 
-    // Avoid immediate back-to-back self-monologue unless user explicitly targeted that puppet
-    const excludeIds: string[] = [];
-    if (!explicitTarget && lastEntry && lastEntry.speakerKind !== 'narrator') {
-      excludeIds.push(lastEntry.speakerId);
-    }
+    const allowReentry = reqBody.allowReentry !== false;
+    const requestedBeats = reqBody.maxBeats ?? reqBody.maxPuppets;
+    const maxBeats =
+      typeof requestedBeats === 'number' && Number.isFinite(requestedBeats) && requestedBeats >= 1
+        ? Math.min(20, Math.round(requestedBeats))
+        : 4;
 
-    const maxPuppets =
-      typeof reqBody.maxPuppets === 'number' && reqBody.maxPuppets >= 1
-        ? Math.min(camp.puppets.length, Math.round(reqBody.maxPuppets))
-        : Math.min(4, camp.puppets.length);
+    // Pass immediate last speaker via `initialLastSpeakerId` instead of permanent lockout
+    // so even a 2-puppet cast can converse naturally back-and-forth across all requested beats!
+    const initialLastSpeakerId =
+      !explicitTarget && lastEntry && lastEntry.speakerKind !== 'narrator'
+        ? lastEntry.speakerId
+        : undefined;
 
     const reacted = await ctx.stage.triggerStagePuppetReactions({
       camp,
       narrationSummary: originBeat,
       primaryActorName: explicitTarget?.name,
-      excludePuppetIds: excludeIds,
-      maxPuppets,
+      maxBeats,
+      allowReentry,
+      respectEarlyEnd: reqBody.respectEarlyEnd ?? false,
+      initialLastSpeakerId,
       channelId: 'main',
       respectManualMode: !explicitTarget,
       requireFirstActor: true,
@@ -76,8 +88,8 @@ export async function handleStageRoutes(
     store.save(camp);
     ctx.realtime.broadcastCampaign(
       camp,
-      reacted.length > 0
-        ? { text: `舞台顺演完成：${reacted.join(' → ')}`, targetTab: 'stage' }
+      reacted.length > 0 && !reqBody.continuous
+        ? { text: `舞台顺演完成（${reacted.length}拍）：${reacted.join(' → ')}`, targetTab: 'stage' }
         : undefined
     );
     return jsonResponse({

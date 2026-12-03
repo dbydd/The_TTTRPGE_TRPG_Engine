@@ -1,133 +1,405 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckSquare, RefreshCw, Send, Shirt, Sparkles, Square, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  deriveCanvasViewState,
+  Activity,
+  CheckSquare,
+  Clock,
+  Code2,
+  Edit3,
+  LayoutGrid,
+  Map as MapIcon,
+  Plus,
+  RefreshCw,
+  Save,
+  ScrollText,
+  Send,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
   useAppSelector,
   useCanvasViewModel,
-  useWorkspaceViewModel,
 } from '../viewmodels';
-import { InteractiveMapBoard } from './InteractiveMapBoard';
+import type { WidgetEventTarget, WidgetTemplateMeta } from '../types/trpg';
+
+function injectBaseHref(html: string, origin: string): string {
+  if (!origin || /<base\s/i.test(html)) return html;
+  const baseTag = `<base href="${origin.replace(/"/g, '&quot;')}/" />`;
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head[^>]*>/i, (m) => `${m}\n${baseTag}`);
+  }
+  return `<!doctype html><html><head>${baseTag}</head><body>${html}</body></html>`;
+}
+
+function renderTemplateIcon(icon: WidgetTemplateMeta['icon']) {
+  switch (icon) {
+    case 'scroll':
+      return <ScrollText size={15} />;
+    case 'check-square':
+      return <CheckSquare size={15} />;
+    case 'clock':
+      return <Clock size={15} />;
+    case 'map':
+      return <MapIcon size={15} />;
+    case 'edit':
+      return <Edit3 size={15} />;
+    case 'code':
+    default:
+      return <Code2 size={15} />;
+  }
+}
 
 export const CanvasPane: React.FC = () => {
   const canvasVM = useCanvasViewModel();
-  const workspaceVM = useWorkspaceViewModel();
   const state = useAppSelector((s) => ({
     campaign: s.campaign,
     canvasTab: s.canvasTab,
     userRole: s.userRole,
-    selectedZoneId: s.selectedZoneId,
     isBusy: s.isBusy,
+    widgetTemplates: s.widgetTemplates,
+    lastWidgetDispatchEvent: s.lastWidgetDispatchEvent,
   }));
 
-  const [selectedRuleId, setSelectedRuleId] = useState<string>('');
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [spawnPromptOpen, setSpawnPromptOpen] = useState(false);
   const [spawnDraft, setSpawnDraft] = useState('');
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [newWidgetOpen, setNewWidgetOpen] = useState(false);
+  const [newWidgetTitle, setNewWidgetTitle] = useState('');
+  const [newWidgetId, setNewWidgetId] = useState('');
+  const [codeEditorOpen, setCodeEditorOpen] = useState(false);
+  const [codeDraft, setCodeDraft] = useState('');
+  const [titleDraft, setTitleDraft] = useState('');
+  const [savingCode, setSavingCode] = useState(false);
+  const [bridgePanelOpen, setBridgePanelOpen] = useState(false);
+  const [installingId, setInstallingId] = useState<string | null>(null);
 
-  const activeWidgetId = state.campaign?.activeWidgetId ?? '';
-  const puppets = state.campaign?.puppets ?? [];
-  const agents = state.campaign?.agents ?? [];
-  const currentTime = state.campaign?.currentTime ?? '';
-  const currentLocation = state.campaign?.currentLocation ?? '';
-  const clockProgress = state.campaign?.clockProgress ?? 0;
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const lastTableMsgIdRef = useRef<string>('');
+  const lastStageEntryIdRef = useRef<string>('');
+  const lastDispatchedEventIdRef = useRef<string>('');
+
+  const campaign = state.campaign;
+  const widgets = campaign?.widgets ?? [];
+  const activeWidget = useMemo(() => {
+    if (widgets.length === 0) return undefined;
+    const preferredId = campaign?.activeWidgetId || state.canvasTab;
+    return widgets.find((w) => w.id === preferredId) ?? widgets[0];
+  }, [widgets, campaign?.activeWidgetId, state.canvasTab]);
+  const activeWidgetId = activeWidget?.id ?? '';
+
+  const hostOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const postToIframe = useCallback((message: Record<string, unknown>) => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(message, '*');
+  }, []);
 
   const pushHostStateToIframe = useCallback(() => {
+    if (!campaign || !activeWidgetId) return;
+    const puppets = campaign.puppets ?? [];
+    const agents = campaign.agents ?? [];
     const humanAgent = agents.find((a) => a.kind === 'human_pl');
     const primaryPuppet =
       (humanAgent?.boundPuppetId && puppets.find((p) => p.id === humanAgent.boundPuppetId)) ||
       puppets.find((p) => p.roleType === 'pc') ||
       puppets[0];
-    if (iframeRef.current?.contentWindow && primaryPuppet) {
-      iframeRef.current.contentWindow.postMessage(
-        {
-          source: 'tttrpge-host',
-          type: 'state_sync',
-          puppetId: primaryPuppet.id,
-          puppetName: primaryPuppet.name,
-          hp: primaryPuppet.stateProjection.hp,
-          hpMax: primaryPuppet.stateProjection.hpMax,
-          cognition: primaryPuppet.stateProjection.cognition,
-          cognitionMax: primaryPuppet.stateProjection.cognitionMax,
-          time: currentTime,
-          location: currentLocation,
-          clockProgress,
-        },
-        '*'
-      );
-    }
-  }, [agents, puppets, currentTime, currentLocation, clockProgress]);
 
+    postToIframe({
+      source: 'tttrpge-host',
+      type: 'state_sync',
+      widgetId: activeWidgetId,
+      origin: hostOrigin,
+      viewerRole: state.userRole,
+      // Legacy flat fields kept for 100% compatibility with existing custom widgets
+      puppetId: primaryPuppet?.id || '',
+      puppetName: primaryPuppet?.name || '',
+      hp: primaryPuppet?.stateProjection.hp ?? 0,
+      hpMax: primaryPuppet?.stateProjection.hpMax ?? 0,
+      cognition: primaryPuppet?.stateProjection.cognition ?? 0,
+      cognitionMax: primaryPuppet?.stateProjection.cognitionMax ?? 0,
+      time: campaign.currentTime,
+      location: campaign.currentLocation,
+      clockProgress: campaign.clockProgress,
+      // Full role-projected campaign snapshot for rich programmable widgets & preset templates
+      campaign: {
+        id: campaign.id,
+        title: campaign.title,
+        subtitle: campaign.subtitle,
+        currentLocation: campaign.currentLocation,
+        currentTime: campaign.currentTime,
+        clockProgress: campaign.clockProgress,
+        phase: campaign.phase,
+        rules: campaign.rules,
+        quests: campaign.quests,
+        zones: campaign.zones,
+        mapBoard: campaign.mapBoard,
+        puppets: campaign.puppets,
+        agents: campaign.agents,
+        assets: campaign.assets,
+        channels: campaign.channels,
+        recentTableMessages: campaign.tableMessages.slice(-20),
+        recentStageEntries: campaign.stageEntries.slice(-20),
+        bridgeLogs: campaign.bridgeLogs.slice(0, 20),
+      },
+    });
+  }, [campaign, activeWidgetId, hostOrigin, state.userRole, postToIframe]);
+
+  // Ensure preset templates are loaded if not already fetched
+  useEffect(() => {
+    if (state.widgetTemplates.length === 0) {
+      void canvasVM.loadWidgetTemplates().catch(() => {});
+    }
+  }, [canvasVM, state.widgetTemplates.length]);
+
+  // Listen to Widget -> Host / Left Table / Left Stage postMessage events
   useEffect(() => {
     const handler = (event: MessageEvent) => {
       const data = event.data;
-      if (data && data.source === 'tttrpge-widget' && typeof data.action === 'string') {
-        void canvasVM.handleWidgetEvent({
-          action: data.action,
-          payload: (data.payload && typeof data.payload === 'object' ? data.payload : {}) as Record<
-            string,
-            unknown
-          >,
-          widgetId: String(data.widgetId || activeWidgetId),
-        });
+      if (!data || data.source !== 'tttrpge-widget' || typeof data.action !== 'string') return;
+      const widgetId = String(data.widgetId || activeWidgetId);
+      const requestId = typeof data.requestId === 'string' ? data.requestId : undefined;
+
+      if (data.action === 'widget_ready' || data.action === 'request_state') {
+        pushHostStateToIframe();
+        if (requestId) {
+          postToIframe({
+            source: 'tttrpge-host',
+            type: 'action_ack',
+            requestId,
+            action: data.action,
+            ok: true,
+          });
+        }
+        return;
       }
+
+      const rawTarget = data.target;
+      const target: WidgetEventTarget | undefined =
+        rawTarget === 'table' ||
+        rawTarget === 'stage' ||
+        rawTarget === 'both' ||
+        rawTarget === 'host'
+          ? rawTarget
+          : undefined;
+      const payload = (
+        data.payload && typeof data.payload === 'object' ? data.payload : {}
+      ) as Record<string, unknown>;
+
+      void canvasVM
+        .handleWidgetEvent({
+          action: data.action,
+          target,
+          payload,
+          widgetId,
+          requestId,
+        })
+        .then((ok) => {
+          if (requestId) {
+            postToIframe({
+              source: 'tttrpge-host',
+              type: 'action_ack',
+              requestId,
+              action: data.action,
+              ok,
+            });
+          }
+        })
+        .catch((err) => {
+          if (requestId) {
+            postToIframe({
+              source: 'tttrpge-host',
+              type: 'action_ack',
+              requestId,
+              action: data.action,
+              ok: false,
+              error: String(err),
+            });
+          }
+        });
     };
     window.addEventListener('message', handler);
     return () => window.removeEventListener('message', handler);
-  }, [canvasVM, activeWidgetId]);
+  }, [canvasVM, activeWidgetId, pushHostStateToIframe, postToIframe]);
 
+  // Push full state sync whenever campaign or active tab changes
   useEffect(() => {
     pushHostStateToIframe();
-  }, [pushHostStateToIframe, activeWidgetId]);
+  }, [pushHostStateToIframe]);
 
-  if (!state.campaign) return null;
+  // Stream incremental new Table messages (Left Chat -> Right Custom Widget)
+  useEffect(() => {
+    const msgs = campaign?.tableMessages ?? [];
+    if (msgs.length === 0) return;
+    const latest = msgs[msgs.length - 1];
+    if (!lastTableMsgIdRef.current) {
+      lastTableMsgIdRef.current = latest.id;
+      return;
+    }
+    if (latest.id !== lastTableMsgIdRef.current) {
+      lastTableMsgIdRef.current = latest.id;
+      if (activeWidgetId) {
+        postToIframe({
+          source: 'tttrpge-host',
+          type: 'table_message',
+          eventType: 'table_message',
+          channel: latest.channel,
+          message: latest,
+        });
+      }
+    }
+  }, [campaign?.tableMessages, activeWidgetId, postToIframe]);
 
-  const { campaign, canvasTab: activeTab, isBusy } = state;
-  const { selectedZone, mapBoard, allMapTags, activeWidget, pcPuppets, visibleQuests } =
-    deriveCanvasViewState(state);
-  const effectiveSelectedRuleId =
-    selectedRuleId && campaign.rules.some((r) => r.id === selectedRuleId)
-      ? selectedRuleId
-      : campaign.rules.find((r) => r.flagged)?.id || campaign.rules[0]?.id || '';
+  // Stream incremental new Stage entries (Left Puppet Stage -> Right Custom Widget)
+  useEffect(() => {
+    const entries = campaign?.stageEntries ?? [];
+    if (entries.length === 0) return;
+    const latest = entries[entries.length - 1];
+    if (!lastStageEntryIdRef.current) {
+      lastStageEntryIdRef.current = latest.id;
+      return;
+    }
+    if (latest.id !== lastStageEntryIdRef.current) {
+      lastStageEntryIdRef.current = latest.id;
+      if (activeWidgetId) {
+        postToIframe({
+          source: 'tttrpge-host',
+          type: 'stage_entry',
+          eventType: 'stage_entry',
+          entry: latest,
+        });
+      }
+    }
+  }, [campaign?.stageEntries, activeWidgetId, postToIframe]);
+
+  // Forward explicit WebSocket `widget_event` dispatches (from Table, Stage, or AI Agents -> Right Widget)
+  useEffect(() => {
+    const ev = state.lastWidgetDispatchEvent;
+    if (!ev || !activeWidgetId) return;
+    if (ev.id === lastDispatchedEventIdRef.current) return;
+    lastDispatchedEventIdRef.current = ev.id;
+    if (ev.targetWidgetId === '*' || ev.targetWidgetId === activeWidgetId) {
+      postToIframe({
+        source: 'tttrpge-host',
+        type: 'widget_event',
+        eventType: ev.eventType,
+        event: ev,
+      });
+    }
+  }, [state.lastWidgetDispatchEvent, activeWidgetId, postToIframe]);
+
+  // Sync code editor draft when active widget switches
+  useEffect(() => {
+    if (activeWidget) {
+      setCodeDraft(activeWidget.html);
+      setTitleDraft(activeWidget.title);
+    } else {
+      setCodeEditorOpen(false);
+    }
+  }, [activeWidget?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const preparedSrcDoc = useMemo(() => {
+    if (!activeWidget) return '';
+    return injectBaseHref(activeWidget.html, hostOrigin);
+  }, [activeWidget, hostOrigin]);
+
+  if (!campaign) return null;
+
+  const isReadOnly = state.userRole === 'spectator';
 
   const handleSpawnSubmit = async () => {
     const trimmed = spawnDraft.trim();
-    if (!trimmed || isBusy) return;
+    if (!trimmed || state.isBusy) return;
     setSpawnDraft('');
     setSpawnPromptOpen(false);
     await canvasVM.requestKpWidget(trimmed);
   };
 
+  const handleInstallTemplate = async (templateId: string) => {
+    if (isReadOnly || installingId) return;
+    setInstallingId(templateId);
+    try {
+      await canvasVM.installWidgetTemplate(templateId);
+      setPickerOpen(false);
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const handleCreateCustomWidget = async () => {
+    if (isReadOnly) return;
+    const title = newWidgetTitle.trim() || '自定义画布';
+    await canvasVM.createWidget({
+      ...(newWidgetId.trim() ? { id: newWidgetId.trim() } : {}),
+      title,
+    });
+    setNewWidgetTitle('');
+    setNewWidgetId('');
+    setNewWidgetOpen(false);
+    setPickerOpen(false);
+  };
+
+  const handleSaveCode = async () => {
+    if (!activeWidget || isReadOnly || savingCode) return;
+    setSavingCode(true);
+    try {
+      await canvasVM.updateWidget(activeWidget.id, {
+        title: titleDraft.trim() || activeWidget.title,
+        html: codeDraft,
+      });
+      setCodeEditorOpen(false);
+    } finally {
+      setSavingCode(false);
+    }
+  };
+
+  const installedTemplateIds = new Set(
+    widgets.map((w) => w.templateId || w.id).filter(Boolean)
+  );
+
   return (
-    <section className="pane pane-canvas" aria-label="动态组件画布区">
+    <section className="pane pane-canvas" aria-label="可编程自定义画布区">
       <header className="pane-header">
-        <h2 className="pane-title">动态桌面画布</h2>
-        <button
-          type="button"
-          className="btn-quiet"
-          onClick={() => setSpawnPromptOpen((v) => !v)}
-          title="向 KP 下达指令，现场热生成一段可交互 HTML/JS 沙箱小组件"
-        >
-          <Sparkles size={14} />
-          KP 热生成组件
-        </button>
+        <h2 className="pane-title">自定义画布</h2>
+        <div className="canvas-header-actions">
+          {!isReadOnly && (
+            <>
+              <button
+                type="button"
+                className="btn-quiet"
+                onClick={() => {
+                  setPickerOpen((v) => !v);
+                  setSpawnPromptOpen(false);
+                }}
+                title="从预制模板挂载标签页，或新建空白可编程自定义画布"
+              >
+                <Plus size={14} />
+                模板 / 新建
+              </button>
+              <button
+                type="button"
+                className="btn-quiet"
+                onClick={() => {
+                  setSpawnPromptOpen((v) => !v);
+                  setPickerOpen(false);
+                }}
+                title="向 KP 下达指令，现场热生成一段可交互 HTML/JS 画布并直接注册为标签页"
+              >
+                <Sparkles size={14} />
+                KP 热生成
+              </button>
+            </>
+          )}
+        </div>
       </header>
 
+      {/* Quick KP Hot-Generate Bar */}
       {spawnPromptOpen && (
-        <div
-          style={{
-            padding: '8px 12px',
-            borderBottom: '1px solid var(--border-subtle)',
-            background: 'rgba(223, 161, 43, 0.06)',
-            display: 'flex',
-            gap: 6,
-            alignItems: 'center',
-          }}
-        >
+        <div className="canvas-inline-bar">
           <input
             type="text"
             className="composer-textarea"
             style={{ minHeight: 32, padding: '5px 9px', fontSize: 12.5, flex: 1 }}
-            placeholder="描述想让 KP 热生成的沙箱组件（如：密码锁破译器 / 线索关联图 / 倒计时仪）..."
+            placeholder="描述想让 KP 热生成的画布组件（如：密码锁破译器 / 线索关联图 / 战斗先攻表）..."
             value={spawnDraft}
             onChange={(e) => setSpawnDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -145,9 +417,10 @@ export const CanvasPane: React.FC = () => {
             type="button"
             className="btn-primary"
             style={{ padding: '6px 10px', fontSize: 12 }}
-            disabled={!spawnDraft.trim() || isBusy}
+            disabled={!spawnDraft.trim() || state.isBusy}
             onClick={() => void handleSpawnSubmit()}
           >
+            <Send size={12} />
             生成
           </button>
           <button
@@ -161,326 +434,318 @@ export const CanvasPane: React.FC = () => {
         </div>
       )}
 
-      <div className="canvas-tabs" role="tablist" aria-label="动态桌面组件切换">
-        {(
-          [
-            ['rules', '规则手账'],
-            ['quests', '任务卡'],
-            ['map', '探索地图'],
-            ['status', '状态与换装'],
-            ['sandbox', '可编程沙箱'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            className="canvas-tab"
-            aria-selected={activeTab === id}
-            onClick={() => canvasVM.setActiveTab(id)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      {/* Preset Template & Blank Canvas Picker Drawer */}
+      {pickerOpen && (
+        <div className="canvas-template-drawer" role="region" aria-label="预制模板与新建自定义画布">
+          <div className="canvas-template-drawer-head">
+            <span className="canvas-template-drawer-title">
+              <LayoutGrid size={14} />
+              预制模板库（点击即注册为右侧标签页）
+            </span>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <button
+                type="button"
+                className="btn-text bridge-link"
+                onClick={() => setNewWidgetOpen((v) => !v)}
+              >
+                <Code2 size={13} />
+                {newWidgetOpen ? '收起空白新建' : '空白 HTML 画布'}
+              </button>
+              <button
+                type="button"
+                className="btn-text"
+                onClick={() => setPickerOpen(false)}
+                aria-label="关闭模板库"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
 
-      <div className="pane-scroll">
-        <div className="canvas-body">
-          {activeTab === 'rules' && (
-            <div>
-              <div className="rule-sheet-header">
-                <h3 className="rule-sheet-title">{campaign.title} · 规则与线索手账</h3>
-                <p className="rule-sheet-sub">
-                  点击条款排查矛盾或标记存疑，支持经由 Widget Bridge 直接发往桌边质询 KP
-                </p>
-              </div>
-              {campaign.rules.length === 0 ? (
-                <p className="rule-sheet-sub">
-                  当前团本暂无规则条款，可编辑 handouts/rules.json 或让 KP 动态写入。
-                </p>
-              ) : (
-                <ol className="rule-list">
-                  {campaign.rules.map((rule) => {
-                    const isSelected = effectiveSelectedRuleId === rule.id;
-                    return (
-                      <li
-                        key={rule.id}
-                        className={`rule-item ${rule.flagged ? 'is-anomaly' : ''} ${
-                          isSelected ? 'is-selected' : ''
-                        }`}
-                        onClick={() => setSelectedRuleId(rule.id)}
-                      >
-                      <p className="rule-item-text">
-                        <strong>{rule.clauseNo}：</strong>
-                        {rule.text}
-                      </p>
-                      {rule.anomalyNote && (
-                        <div className="rule-item-note">{rule.anomalyNote}</div>
-                      )}
-                      {isSelected && (
-                        <div className="rule-item-actions">
-                          <button
-                            type="button"
-                            className="btn-text"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void canvasVM.toggleRuleFlag(rule.id);
-                            }}
-                          >
-                            {rule.flagged ? '取消异常标红' : '标记为矛盾条款'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-text bridge-link"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void canvasVM.questionRule(rule);
-                            }}
-                          >
-                            <Send size={13} />
-                            发至桌边质询 KP
-                          </button>
-                        </div>
-                      )}
-                    </li>
-                  );
-                  })}
-                </ol>
-              )}
+          {newWidgetOpen && (
+            <div className="canvas-new-form">
+              <input
+                type="text"
+                className="composer-textarea"
+                style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5, flex: 1 }}
+                placeholder="标签标题（如：线索板 / 先攻表）"
+                value={newWidgetTitle}
+                onChange={(e) => setNewWidgetTitle(e.target.value)}
+              />
+              <input
+                type="text"
+                className="composer-textarea"
+                style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5, width: 130 }}
+                placeholder="英文 ID（可选）"
+                value={newWidgetId}
+                onChange={(e) => setNewWidgetId(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ padding: '6px 10px', fontSize: 12 }}
+                onClick={() => void handleCreateCustomWidget()}
+              >
+                创建标签
+              </button>
             </div>
           )}
 
-          {activeTab === 'quests' && (
-            <div className="quest-list">
-              {visibleQuests.length === 0 && (
-                <p className="rule-sheet-sub">
-                  当前暂无公开任务卡，KP 可直接编辑或写入 quests/*.json 热同步任务目标。
-                </p>
-              )}
-              {visibleQuests.map((q) => (
-                <article key={q.id} className="quest-block">
-                  {q.artUrl && (
-                    <img className="quest-cover" src={q.artUrl} alt={q.title} />
-                  )}
-                  <div className="quest-head">
-                    <h3 className="quest-title">{q.title}</h3>
-                    <span
-                      className={`quest-kind ${q.status === 'completed' ? 'is-completed' : ''}`}
-                    >
-                      {q.status === 'completed'
-                        ? '已完成'
-                        : q.kind === 'main'
-                          ? '主线任务'
-                          : q.kind === 'secret'
-                            ? '私密任务'
-                            : '支线调查'}
+          <div className="canvas-template-grid">
+            {state.widgetTemplates.map((tpl) => {
+              const isMounted = installedTemplateIds.has(tpl.id) || installedTemplateIds.has(tpl.defaultWidgetId);
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className={`canvas-template-card ${isMounted ? 'is-mounted' : ''}`}
+                  disabled={installingId === tpl.id}
+                  onClick={() => void handleInstallTemplate(tpl.id)}
+                >
+                  <div className="canvas-template-card-head">
+                    <span className="canvas-template-card-icon">
+                      {renderTemplateIcon(tpl.icon)}
                     </span>
+                    <span className="canvas-template-card-title">{tpl.title}</span>
+                    {isMounted && <span className="canvas-template-badge">已挂载</span>}
                   </div>
-                  <p className="quest-summary">{q.summary}</p>
-                  <ul className="quest-objectives">
-                    {q.objectives.map((obj) => (
-                      <li key={obj.id}>
-                        <button
-                          type="button"
-                          className={`quest-obj-btn ${obj.done ? 'is-done' : ''}`}
-                          onClick={() => void canvasVM.toggleQuestObjective(q.id, obj.id)}
-                        >
-                          {obj.done ? (
-                            <CheckSquare
-                              size={16}
-                              color="#57bc85"
-                              style={{ flexShrink: 0, marginTop: 3 }}
-                            />
-                          ) : (
-                            <Square
-                              size={16}
-                              color="#91a69d"
-                              style={{ flexShrink: 0, marginTop: 3 }}
-                            />
-                          )}
-                          <span>{obj.text}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </article>
-              ))}
-            </div>
-          )}
+                  <span className="canvas-template-card-desc">{tpl.description}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
-          {activeTab === 'map' && (
-            <InteractiveMapBoard
-              board={mapBoard}
-              zones={campaign.zones}
-              assets={campaign.assets}
-              allTags={allMapTags}
-              selectedZone={selectedZone}
-              userRole={state.userRole}
-              canvasVM={canvasVM}
+      {/* Dynamic Programmable Tab Bar — every registered widget is directly a tab! */}
+      {widgets.length > 0 && (
+        <div className="canvas-tabs" role="tablist" aria-label="已注册自定义画布标签页">
+          {widgets.map((w) => {
+            const isActive = w.id === activeWidget?.id;
+            return (
+              <div
+                key={w.id}
+                className={`canvas-tab-item ${isActive ? 'is-active' : ''}`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  className="canvas-tab"
+                  aria-selected={isActive}
+                  onClick={() => void canvasVM.selectWidget(w.id)}
+                  title={`${w.title} (widgets/${w.id}.html)`}
+                >
+                  {w.title}
+                </button>
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    className="canvas-tab-close"
+                    aria-label={`关闭画布标签 ${w.title}`}
+                    title={`关闭并移除「${w.title}」`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void canvasVM.deleteWidget(w.id);
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {!isReadOnly && (
+            <button
+              type="button"
+              className="canvas-tab-add"
+              onClick={() => setPickerOpen((v) => !v)}
+              title="添加预制模板或新建自定义画布标签页"
+              aria-label="添加画布标签页"
+            >
+              <Plus size={14} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Canvas Body: Completely Blank Programmable Area OR Active Registered Widget Tab */}
+      {!activeWidget ? (
+        <div className="pane-scroll">
+          <div className="canvas-blank-stage">
+            <div className="canvas-blank-hero">
+              <div className="canvas-blank-icon">
+                <LayoutGrid size={22} />
+              </div>
+              <h3 className="canvas-blank-title">空白可编程自定义画布区</h3>
+              <p className="canvas-blank-desc">
+                右侧画板默认完全留空，不再硬编码固定模块。你可以按需安装预制模板、编写自定义 HTML/JS 组件，或让 KP 现场热生成并自动注册为顶部标签页，且支持与左侧聊天区、人偶舞台区的双向实时事件通信。
+              </p>
+              {!isReadOnly && (
+                <div className="canvas-blank-cta">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => setPickerOpen(true)}
+                  >
+                    <Plus size={14} />
+                    打开预制模板库
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    onClick={() => void handleInstallTemplate('blank-canvas')}
+                  >
+                    <Code2 size={14} />
+                    新建空白自定义画布
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    onClick={() => setSpawnPromptOpen(true)}
+                  >
+                    <Sparkles size={14} />
+                    让 KP 热生成组件
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {!isReadOnly && state.widgetTemplates.length > 0 && (
+              <div className="canvas-blank-presets">
+                <div className="canvas-blank-presets-label">快速挂载预制模板</div>
+                <div className="canvas-template-grid">
+                  {state.widgetTemplates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className="canvas-template-card"
+                      disabled={installingId === tpl.id}
+                      onClick={() => void handleInstallTemplate(tpl.id)}
+                    >
+                      <div className="canvas-template-card-head">
+                        <span className="canvas-template-card-icon">
+                          {renderTemplateIcon(tpl.icon)}
+                        </span>
+                        <span className="canvas-template-card-title">{tpl.title}</span>
+                      </div>
+                      <span className="canvas-template-card-desc">{tpl.description}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="canvas-widget-host">
+          <div className="canvas-widget-subbar">
+            <span className="canvas-widget-meta" title={activeWidget.description}>
+              <code>widgets/{activeWidget.id}.html</code> · {activeWidget.author}
+            </span>
+            <div className="canvas-widget-actions">
+              <button
+                type="button"
+                className="btn-text"
+                onClick={pushHostStateToIframe}
+                title="立即向当前画布重新同步完整战役状态"
+              >
+                <RefreshCw size={12} />
+                同步
+              </button>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  className={`btn-text ${codeEditorOpen ? 'bridge-link' : ''}`}
+                  onClick={() => {
+                    setCodeDraft(activeWidget.html);
+                    setTitleDraft(activeWidget.title);
+                    setCodeEditorOpen((v) => !v);
+                  }}
+                  title="查看或直接编辑该标签页的 HTML/JS 源码（保存即落盘热重载）"
+                >
+                  <Code2 size={12} />
+                  {codeEditorOpen ? '返回视图' : '源码'}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn-text ${bridgePanelOpen ? 'bridge-link' : ''}`}
+                onClick={() => setBridgePanelOpen((v) => !v)}
+                title="查看右侧自定义区 ↔ 左侧聊天区/人偶区的双向事件通信日志"
+              >
+                <Activity size={12} />
+                事件 ({campaign.bridgeLogs.length})
+              </button>
+            </div>
+          </div>
+
+          {codeEditorOpen ? (
+            <div className="canvas-code-editor">
+              <div className="canvas-code-editor-bar">
+                <input
+                  type="text"
+                  className="composer-textarea"
+                  style={{ minHeight: 30, padding: '4px 8px', fontSize: 12.5, flex: 1 }}
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  placeholder="标签页标题"
+                />
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: '5px 10px', fontSize: 12 }}
+                  disabled={savingCode}
+                  onClick={() => void handleSaveCode()}
+                >
+                  <Save size={12} />
+                  {savingCode ? '保存中...' : '保存并热更新'}
+                </button>
+              </div>
+              <textarea
+                className="canvas-code-textarea"
+                value={codeDraft}
+                onChange={(e) => setCodeDraft(e.target.value)}
+                spellCheck={false}
+                aria-label="自定义画布 HTML 源码编辑"
+              />
+            </div>
+          ) : (
+            <iframe
+              ref={iframeRef}
+              key={activeWidget.id}
+              title={activeWidget.title}
+              className="canvas-widget-iframe"
+              sandbox="allow-scripts"
+              srcDoc={preparedSrcDoc}
+              onLoad={pushHostStateToIframe}
             />
           )}
 
-          {activeTab === 'status' && (
-            <div>
-              <div className="clock-block">
-                <div className="clock-row">
-                  <span className="pc-stat-name">剧情进度时钟</span>
-                  <span className="stage-speaker-meta tabular">
-                    当前 {campaign.currentTime} · 进度 {campaign.clockProgress}/6
-                  </span>
-                </div>
-                <div className="clock-segments" aria-label={`时间进度 ${campaign.clockProgress} / 6`}>
-                  {Array.from({ length: 6 }).map((_, idx) => (
-                    <div
-                      key={idx}
-                      className={`clock-seg ${
-                        idx < campaign.clockProgress
-                          ? campaign.clockProgress >= 5
-                            ? 'is-danger'
-                            : 'is-filled'
-                          : ''
-                      }`}
-                    />
-                  ))}
-                </div>
-                <span className="rule-sheet-sub">
-                  当前场景：{campaign.currentLocation}（由 KP 叙事与沙箱事件实时推进）
+          {bridgePanelOpen && (
+            <div className="canvas-bridge-drawer">
+              <div className="canvas-bridge-drawer-head">
+                <span className="bridge-log-title">
+                  双向事件总线日志（自定义区 ↔ 聊天区 / 人偶区）
                 </span>
-              </div>
-
-              {pcPuppets.map((pc) => {
-                const sp = pc.stateProjection;
-                const hpPct = Math.round((sp.hp / sp.hpMax) * 100);
-                const cogPct = Math.round((sp.cognition / sp.cognitionMax) * 100);
-                const activeOutfit = pc.outfits.find((o) => o.id === pc.activeOutfitId);
-                return (
-                  <div key={pc.id} className="pc-stat-row">
-                    <div className="stage-entry-row">
-                      <img className="avatar-img avatar-md" src={pc.avatarUrl} alt={pc.name} />
-                      <div className="stage-entry-main">
-                        <div className="pc-stat-head">
-                          <span className="pc-stat-name">{pc.name}</span>
-                          <button
-                            type="button"
-                            className="btn-text bridge-link"
-                            onClick={() => workspaceVM.inspectPuppet(pc.id)}
-                          >
-                            <Shirt size={13} />
-                            三视图与换装
-                          </button>
-                        </div>
-                        <span className="pc-stat-owner">
-                          当前服装：{activeOutfit?.name || '默认'} · {pc.ownerDisplayName}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="meter-grid">
-                      <div className="meter-item">
-                        <div className="meter-label-row tabular">
-                          <span>体力</span>
-                          <span>
-                            {sp.hp}/{sp.hpMax}
-                          </span>
-                        </div>
-                        <div className="meter-track">
-                          <div
-                            className={`meter-fill ${hpPct < 45 ? 'is-low' : ''}`}
-                            style={{ width: `${hpPct}%` }}
-                          />
-                        </div>
-                      </div>
-                      <div className="meter-item">
-                        <div className="meter-label-row tabular">
-                          <span>认知稳定</span>
-                          <span>
-                            {sp.cognition}/{sp.cognitionMax}
-                          </span>
-                        </div>
-                        <div className="meter-track">
-                          <div
-                            className={`meter-fill is-cognition ${cogPct < 55 ? 'is-low' : ''}`}
-                            style={{ width: `${cogPct}%` }}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                    <div className="pc-inventory">状态：{sp.condition}</div>
-                    <div className="pc-inventory">持物：{sp.inventory.join(' · ')}</div>
-                    {sp.skills && Object.keys(sp.skills).length > 0 && (
-                      <div className="pc-inventory tabular">
-                        技能：
-                        {Object.entries(sp.skills)
-                          .map(([k, v]) => `${k} ${v}`)
-                          .join(' · ')}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {activeTab === 'sandbox' && !activeWidget && (
-            <p className="rule-sheet-sub">
-              当前暂无挂载的沙箱组件，点右上角「KP 热生成组件」即可让 KP 现场编写并挂载交互面板。
-            </p>
-          )}
-
-          {activeTab === 'sandbox' && activeWidget && (
-            <div className="stage-map-wrap">
-              <div className="sandbox-toolbar">
-                <select
-                  className="sandbox-select"
-                  value={activeWidget.id}
-                  onChange={(e) => canvasVM.selectWidget(e.target.value)}
-                  aria-label="选择已挂载的沙箱组件"
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => setBridgePanelOpen(false)}
+                  aria-label="关闭事件日志"
                 >
-                  {campaign.widgets.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.title}
-                    </option>
-                  ))}
-                </select>
-                {campaign.widgets.length > 1 && (
-                  <button
-                    type="button"
-                    className="btn-text"
-                    onClick={() => void canvasVM.cycleWidget()}
-                    title="轮换到下一个已挂载组件"
-                  >
-                    <RefreshCw size={12} />
-                    切换
-                  </button>
-                )}
-                <span className="rule-sheet-sub">{activeWidget.author}</span>
+                  <X size={12} />
+                </button>
               </div>
-
-              <p className="rule-sheet-sub" style={{ margin: 0 }}>
-                {activeWidget.description}
-              </p>
-
-              <iframe
-                ref={iframeRef}
-                key={activeWidget.id}
-                title={activeWidget.title}
-                className="sandbox-frame"
-                sandbox="allow-scripts"
-                srcDoc={activeWidget.html}
-                onLoad={pushHostStateToIframe}
-              />
-
-              <div className="bridge-log">
-                <h3 className="bridge-log-title">Widget Bridge 双向通信日志 (postMessage)</h3>
+              <div className="canvas-bridge-drawer-list">
                 {campaign.bridgeLogs.length === 0 ? (
                   <div className="bridge-log-entry">
-                    在上方沙箱组件内拖动滑块或点击按钮，即可观察事件回传至宿主与 KP Agent
+                    暂无事件记录。在画布中触发交互，或在左侧聊天区/人偶区点击「推往画布」即可观察双向事件流。
                   </div>
                 ) : (
-                  campaign.bridgeLogs.slice(0, 4).map((item) => (
+                  campaign.bridgeLogs.slice(0, 12).map((item) => (
                     <div key={item.id} className="bridge-log-entry tabular">
                       [{item.time}]{' '}
-                      {item.direction === 'widget_to_host' ? '组件 → 宿主' : '宿主 → 组件'}：
+                      {item.direction === 'widget_to_host' ? '画布 → 左侧' : '左侧 → 画布'}：
                       {item.summary}
                     </div>
                   ))
@@ -489,7 +754,7 @@ export const CanvasPane: React.FC = () => {
             </div>
           )}
         </div>
-      </div>
+      )}
     </section>
   );
 };

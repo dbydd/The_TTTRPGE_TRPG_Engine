@@ -1,5 +1,12 @@
 import type { ObservableStore } from '../mvvm/observableStore';
-import { applyServerPayload, getHumanAgent, type AppModelState } from '../models/appStore';
+import {
+  applyServerPayload,
+  beginTableRound,
+  clearTableRoundHighlights,
+  dismissTableMessageHighlight,
+  getHumanAgent,
+  type AppModelState,
+} from '../models/appStore';
 import type { CampaignRepository } from '../models/campaignRepository';
 import type {
   ChatChannel,
@@ -362,6 +369,8 @@ export interface TableViewModel {
   toggleAiPaused: () => void;
   startFreeChat: (channelId: string) => Promise<void>;
   stopFreeChat: (channelId: string) => Promise<void>;
+  clearRoundHighlights: (channelId: string) => void;
+  dismissMessageHighlight: (channelId: string, messageId: string) => void;
   loadStickers: () => Promise<{ stickersDir: string; stickers: StickerItem[] }>;
   uploadStickers: (
     files: FileList
@@ -433,16 +442,23 @@ export function createTableViewModel(
     if (state.campaign) {
       const camp = state.campaign;
       const ch = camp.channels.find((c) => c.id === channelId) || camp.channels[0];
+      const effectiveChannelId = ch?.id || channelId;
       const sender =
         asRole === 'human_kp'
           ? camp.agents.find((a) => a.kind === 'kp') || camp.agents[0]
           : getHumanAgent(camp);
+      const senderId = sender?.id || 'pl-human';
+      beginTableRound(store, effectiveChannelId, {
+        channelId: effectiveChannelId,
+        authorId: senderId,
+        body: trimmed,
+      });
       const now = new Date();
       const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
       const optimisticMsg: TableMessage = {
         id: `ooc-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        channel: ch?.id || channelId,
-        authorId: sender?.id || 'pl-human',
+        channel: effectiveChannelId,
+        authorId: senderId,
         authorName: asRole === 'human_kp' ? 'KP (你)' : sender?.name || '你',
         authorAvatarUrl: sender?.avatarUrl,
         authorKind: asRole === 'human_kp' ? 'kp' : 'human_pl',
@@ -469,6 +485,7 @@ export function createTableViewModel(
           : { ...prev, isBusy: true }
       );
     } else {
+      beginTableRound(store, channelId);
       store.setState({ isBusy: true });
     }
 
@@ -536,6 +553,7 @@ export function createTableViewModel(
     batchId?: string,
     note?: string
   ): Promise<void> => {
+    beginTableRound(store, channelId);
     store.setState({ isBusy: true });
     try {
       const res = await repo.adjudicateRolls({ channel: channelId, messageIds, batchId, note });
@@ -562,6 +580,7 @@ export function createTableViewModel(
 
   const startFreeChat = async (channelId: string): Promise<void> => {
     const maxTurns = store.getState().campaign?.maxAutonomousTurns || 3;
+    beginTableRound(store, channelId);
     store.setState({ isBusy: true, freeChatRunning: true });
     try {
       const res = await repo.startFreeChat({
@@ -579,6 +598,14 @@ export function createTableViewModel(
   const stopFreeChat = async (channelId: string): Promise<void> => {
     await repo.stopFreeChat(channelId);
     store.setState({ freeChatRunning: false });
+  };
+
+  const clearRoundHighlights = (channelId: string): void => {
+    clearTableRoundHighlights(store, channelId);
+  };
+
+  const dismissMessageHighlight = (channelId: string, messageId: string): void => {
+    dismissTableMessageHighlight(store, channelId, messageId);
   };
 
   const loadStickers = () => repo.getStickers();
@@ -600,6 +627,8 @@ export function createTableViewModel(
     toggleAiPaused,
     startFreeChat,
     stopFreeChat,
+    clearRoundHighlights,
+    dismissMessageHighlight,
     loadStickers,
     uploadStickers,
   };

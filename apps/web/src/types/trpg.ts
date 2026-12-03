@@ -1,7 +1,8 @@
 export type UserRole = 'human_pl' | 'human_kp' | 'spectator';
 export type GamePhase = 'ooc_discuss' | 'check_resolve' | 'stage_act' | 'free_banter';
 export type PuppetControlMode = 'director' | 'manual' | 'auto';
-export type CanvasTabId = 'rules' | 'quests' | 'map' | 'status' | 'sandbox';
+export type StagePlayMode = 'single' | 'multi_4' | 'multi_8' | 'continuous';
+export type CanvasTabId = string;
 export type MobileTabId = 'stage' | 'table' | 'canvas';
 export type LoreLayer = 'L1_public' | 'L2_discovered' | 'L3_puppet' | 'L4_kp_secret';
 export type ExportFormat = 'novel' | 'screenplay' | 'full_md' | 'json';
@@ -182,6 +183,60 @@ export interface SelfEditLogItem {
   summary: string;
 }
 
+export interface SharedAgentRef {
+  sharedId: string;
+  vaultDir?: string;
+  syncAgentsMd?: boolean;
+  syncMemoryBank?: boolean;
+  syncSession?: boolean;
+  syncWorkspace?: boolean;
+  syncProfile?: boolean;
+}
+
+export interface AgentUsageCostBreakdown {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface AgentUsageTelemetry {
+  model: string;
+  contextTokens: number;
+  contextWindow: number | null;
+  contextPercent: number | null;
+  compactionCount: number;
+  isCompacting?: boolean;
+  lastCompactionAt?: string;
+  lastCompactionBeforeTokens?: number;
+  lastCompactionAfterTokens?: number;
+  lastTurn?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cacheHitRate: number | null;
+    costUsd: number | null;
+    timestamp?: string;
+  };
+  totals: {
+    turns: number;
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cacheHitRate: number | null;
+    costUsd: number | null;
+    costBreakdown?: AgentUsageCostBreakdown;
+    cacheSavingsUsd?: number | null;
+  };
+  pricingSource?: 'provider' | 'live_catalog' | 'pi_builtin' | 'none';
+  pricingPerMillion?: AgentUsageCostBreakdown;
+  updatedAt: string;
+}
+
 export interface PiAgentProfile {
   id: string;
   name: string;
@@ -203,9 +258,12 @@ export interface PiAgentProfile {
   activityChannelId?: string;
   activitySteps?: { label: string; done: boolean }[];
   activityStartedAt?: number;
+  telemetry?: AgentUsageTelemetry;
   sessionCheckpoint: string;
   plugins: string[];
   codemodeEnabled?: boolean;
+  bashEnabled?: boolean;
+  sharedRef?: SharedAgentRef;
   mcpServers?: Record<string, McpServerConfigItem>;
   workspaceFiles: { path: string; content: string }[];
 }
@@ -396,6 +454,29 @@ export interface SandboxWidgetSpec {
   author: string;
   description: string;
   html: string;
+  templateId?: string;
+}
+
+export type WidgetEventTarget = 'table' | 'stage' | 'both' | 'host';
+
+export interface WidgetHostDispatchEvent {
+  id: string;
+  targetWidgetId: string;
+  eventType: string;
+  sourcePane: 'table' | 'stage' | 'agent' | 'host';
+  sourceLabel?: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface WidgetTemplateMeta {
+  id: string;
+  defaultWidgetId: string;
+  title: string;
+  category: 'trpg_core' | 'map' | 'custom';
+  icon: 'scroll' | 'check-square' | 'clock' | 'map' | 'edit' | 'code';
+  author: string;
+  description: string;
 }
 
 export interface BridgeLogItem {
@@ -475,6 +556,9 @@ export interface ModelRoutingConfig {
   hindsight?: HindsightRagConfig;
   codemodeEnabled?: boolean;
   codemodeMode?: 'on' | 'only';
+  bashEnabled?: boolean;
+  llmwikiDir?: string;
+  sharedAgentsDir?: string;
   mcpServers?: Record<string, McpServerConfigItem>;
   piExtensions?: string[];
   piSkills?: string[];
@@ -501,8 +585,49 @@ export interface CheckpointInfo {
 export interface StorageSummary {
   campaignDir: string;
   sqlitePath: string;
+  assetsUploadsDir?: string;
+  llmwikiDir?: string;
+  sharedAgentsDir?: string;
   fileMappedDirs: string[];
   sqliteTables: string[];
+}
+
+export interface LlmWikiPageSummary {
+  path: string;
+  title: string;
+  sizeBytes: number;
+  updatedAt: string;
+  excerpt: string;
+}
+
+export interface LlmWikiOverview {
+  wikiDir: string;
+  isExternal: boolean;
+  relLabel: string;
+  pageCount: number;
+  pages: LlmWikiPageSummary[];
+}
+
+export interface SharedAgentSummary {
+  sharedId: string;
+  dirPath: string;
+  name: string;
+  kind: 'kp' | 'ai_pl';
+  titleBadge: string;
+  archetype: string;
+  bio: string;
+  avatarUrl: string;
+  accentColor: string;
+  diceColor: string;
+  hasAgentsMd: boolean;
+  hasPuppetCard: boolean;
+  hasPiSession?: boolean;
+  sessionFileCount?: number;
+  puppetName?: string;
+  workspaceFileCount: number;
+  memoryEntryCount: number;
+  sharedHindsightBankId: string;
+  updatedAt: string;
 }
 
 export interface ProjectListItem {
@@ -692,6 +817,9 @@ export interface AgentPiInspection {
   capabilities: {
     codemodeEnabled: boolean;
     codemodeMode: 'on' | 'only';
+    bashEnabled?: boolean;
+    assetsUploadsDir?: string;
+    llmwikiDir?: string;
     mcpServers: Array<{
       name: string;
       enabled: boolean;

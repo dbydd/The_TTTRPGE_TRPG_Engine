@@ -184,6 +184,66 @@ export interface SelfEditLogItem {
   summary: string;
 }
 
+export interface SharedAgentRef {
+  sharedId: string;
+  /** Optional pinned directory override; defaults to project/device sharedAgentsDir */
+  vaultDir?: string;
+  /** Live-read & write-through AGENTS.md directly from the shared directory (default true) */
+  syncAgentsMd?: boolean;
+  /** Share a stable cross-campaign Hindsight bank `tttrpge-shared-agent-<sharedId>` (default true) */
+  syncMemoryBank?: boolean;
+  /** Persist & resume the agent's Pi `.pi-sessions/` JSONL tree directly inside the shared directory across campaigns (default true) */
+  syncSession?: boolean;
+  /** Mirror/sync shared workspace memory files under workspace/ (default true) */
+  syncWorkspace?: boolean;
+  /** Sync display profile metadata (bio/titleBadge/archetype/avatar) from shared card on load */
+  syncProfile?: boolean;
+}
+
+export interface AgentUsageCostBreakdown {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface AgentUsageTelemetry {
+  model: string;
+  contextTokens: number;
+  contextWindow: number | null;
+  contextPercent: number | null;
+  compactionCount: number;
+  isCompacting?: boolean;
+  lastCompactionAt?: string;
+  lastCompactionBeforeTokens?: number;
+  lastCompactionAfterTokens?: number;
+  lastTurn?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cacheHitRate: number | null;
+    costUsd: number | null;
+    timestamp?: string;
+  };
+  totals: {
+    turns: number;
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cacheHitRate: number | null;
+    costUsd: number | null;
+    costBreakdown?: AgentUsageCostBreakdown;
+    cacheSavingsUsd?: number | null;
+  };
+  pricingSource?: 'provider' | 'live_catalog' | 'pi_builtin' | 'none';
+  pricingPerMillion?: AgentUsageCostBreakdown;
+  updatedAt: string;
+}
+
 export interface PiAgentProfile {
   id: string;
   name: string;
@@ -205,9 +265,13 @@ export interface PiAgentProfile {
   activityChannelId?: string;
   activitySteps?: { label: string; done: boolean }[];
   activityStartedAt?: number;
+  /** Runtime-computed token/cache/context/cost telemetry (not persisted to profile.json) */
+  telemetry?: AgentUsageTelemetry;
   sessionCheckpoint: string;
   plugins: string[];
   codemodeEnabled?: boolean;
+  bashEnabled?: boolean;
+  sharedRef?: SharedAgentRef;
   mcpServers?: Record<string, McpServerConfigItem>;
   workspaceFiles: { path: string; content: string }[];
 }
@@ -399,6 +463,19 @@ export interface SandboxWidgetSpec {
   author: string;
   description: string;
   html: string;
+  templateId?: string;
+}
+
+export type WidgetEventTarget = 'table' | 'stage' | 'both' | 'host';
+
+export interface WidgetHostDispatchEvent {
+  id: string;
+  targetWidgetId: string; // specific widgetId or '*' for active/all mounted widgets
+  eventType: string;
+  sourcePane: 'table' | 'stage' | 'agent' | 'host';
+  sourceLabel?: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
 }
 
 export interface BridgeLogItem {
@@ -478,6 +555,9 @@ export interface ModelRoutingConfig {
   hindsight?: HindsightRagConfig;
   codemodeEnabled?: boolean; // default true for Agent Zone
   codemodeMode?: 'on' | 'only'; // default 'on'
+  bashEnabled?: boolean; // default false for Agent Zone (opt-in global toggle; overridable per-agent)
+  llmwikiDir?: string; // optional external local LLMWiki vault directory; defaults to <project-dir>/llmwiki
+  sharedAgentsDir?: string; // optional device-level shared Agent cards & memories directory; defaults to ~/.tttrpge/shared-agents
   mcpServers?: Record<string, McpServerConfigItem>; // Global project MCP servers
   piExtensions?: string[]; // Global Pi extension paths / directories / npm packages
   piSkills?: string[]; // Global Pi skill directories / SKILL.md paths
@@ -639,6 +719,9 @@ export interface AgentPiToolGroups {
 export interface AgentPiCapabilities {
   codemodeEnabled: boolean;
   codemodeMode: 'on' | 'only';
+  bashEnabled: boolean;
+  assetsUploadsDir?: string;
+  llmwikiDir?: string;
   mcpServers: AgentPiMcpServerDiagnostic[];
   mcpErrors: string[];
   configuredExtensionPaths: string[];
@@ -659,7 +742,86 @@ export interface AgentPiCapabilities {
     | { enabled: false };
 }
 
+export interface LlmWikiPageSummary {
+  path: string;
+  title: string;
+  sizeBytes: number;
+  updatedAt: string;
+  excerpt: string;
+}
+
+export interface LlmWikiOverview {
+  wikiDir: string;
+  isExternal: boolean;
+  relLabel: string;
+  pageCount: number;
+  pages: LlmWikiPageSummary[];
+}
+
+export interface SharedAgentSummary {
+  sharedId: string;
+  dirPath: string;
+  name: string;
+  kind: 'kp' | 'ai_pl';
+  titleBadge: string;
+  archetype: string;
+  bio: string;
+  avatarUrl: string;
+  accentColor: string;
+  diceColor: string;
+  hasAgentsMd: boolean;
+  hasPuppetCard: boolean;
+  hasPiSession?: boolean;
+  sessionFileCount?: number;
+  puppetName?: string;
+  workspaceFileCount: number;
+  memoryEntryCount: number;
+  sharedHindsightBankId: string;
+  updatedAt: string;
+}
+
+export interface AgentExportBundle {
+  schema: 'tttrpge-agent-bundle/v1';
+  exportedAt: string;
+  sourceCampaignId: string;
+  sourceCampaignTitle: string;
+  sharedId: string;
+  agent: {
+    id: string;
+    name: string;
+    kind: 'kp' | 'ai_pl' | 'human_pl';
+    avatarUrl: string;
+    bio: string;
+    titleBadge: string;
+    accentColor: string;
+    diceColor: string;
+    archetype: string;
+    allowSelfEdit: boolean;
+    plugins: string[];
+    codemodeEnabled?: boolean;
+    bashEnabled?: boolean;
+    model?: string;
+  };
+  agentsMd: string;
+  workspaceFiles: Array<{ path: string; content: string }>;
+  selfEditLogs: SelfEditLogItem[];
+  boundPuppet?: {
+    card: Omit<PuppetCard, 'llmConfig'> & { llmConfig?: Partial<PuppetLLMConfig> };
+    puppetMd: string;
+  };
+  memory: {
+    hindsightBankId: string;
+    hindsightMemories: Array<Record<string, unknown>>;
+    sessionHighlights: Array<{
+      timestamp: string;
+      role: string;
+      text: string;
+    }>;
+  };
+}
+
 export interface AgentPiInspection {
+
   projectId: string;
   agentId: string;
   agentName: string;

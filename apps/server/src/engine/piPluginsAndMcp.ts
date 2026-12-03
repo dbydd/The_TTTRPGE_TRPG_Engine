@@ -302,3 +302,14 @@ export function isAgentCodemodeEnabled(agent: PiAgentProfile, camp: CampaignSnap
   if (typeof camp.modelConfig.codemodeEnabled === 'boolean') return camp.modelConfig.codemodeEnabled;
   return true; // Default ON for Agent Zone!
 }
+
+/**
+ * Dual global + per-agent switch for Pi built-in `bash` tool execution:
+ * 1. Explicit per-agent override (`agent.bashEnabled === true | false`) always wins.
+ * 2. Otherwise inherits global project setting (`camp.modelConfig.bashEnabled`).
+ * 3. Safe default: `false` (off unless opted in globally or for a specific agent).
+ */
+export function isAgentBashEnabled(agent: PiAgentProfile, camp: CampaignSnapshot): boolean {
+  if (typeof agent.bashEnabled === 'boolean') return agent.bashEnabled;
+  return camp.modelConfig.bashEnabled === true;
+}

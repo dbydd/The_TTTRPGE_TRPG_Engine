@@ -22,6 +22,7 @@ import {
 import { DirectorStack } from './directorStack';
 import { buildPuppetHindsightExtension } from './hindsightRag';
 import { applyProviderRequestKnobs } from './llmParams';
+import { resolveUpstreamModelLimits } from './upstreamModelLimits';
 import {
   normalizeProviderBaseUrl,
   resolveModelProtocol,
@@ -519,12 +520,6 @@ export class PiPuppetHub {
     } = resolvePuppetEndpoints(puppet, camp);
     const primaryApiKey = cfg?.apiKey || camp.modelConfig.puppetApiKey || 'no-key';
     const primaryModelId = cfg?.model || camp.modelConfig.puppetModel || '';
-    const contextWindow =
-      cfg?.contextMaxChars && cfg.contextMaxChars > 0
-        ? Math.max(8192, Math.round(cfg.contextMaxChars / 2))
-        : 128000;
-    const maxTokens =
-      cfg?.maxTokens === 0 ? 16384 : Math.max(512, Math.min(1000000, cfg?.maxTokens || 4096));
 
     const modelRuntime = await ModelRuntime.create({
       allowModelNetwork: false,
@@ -532,6 +527,14 @@ export class PiPuppetHub {
       modelsPath: null,
     });
     const modelRegistry = new ModelRegistry(modelRuntime);
+    const primaryLimits = await resolveUpstreamModelLimits({
+      modelId: primaryModelId,
+      baseUrl: primaryBaseUrl,
+      apiKey: primaryApiKey,
+      api: primaryApi,
+      knobs: cfg,
+      modelRuntime,
+    });
     const primaryProviderId = `tttrpge-puppet-${puppet.id}`;
 
     modelRegistry.registerProvider(primaryProviderId, {
@@ -546,8 +549,8 @@ export class PiPuppetHub {
           reasoning: cfg?.enableThinking === 'on' || (cfg?.reasoningEffort !== undefined && cfg.reasoningEffort !== 'default' && cfg.reasoningEffort !== 'none'),
           input: ['text'],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow,
-          maxTokens,
+          contextWindow: primaryLimits.piContextWindow,
+          maxTokens: primaryLimits.piMaxTokens,
           samplingParams: {
             temperature: cfg?.temperature ?? 0.8,
             ...(typeof cfg?.topP === 'number' ? { topP: cfg.topP } : {}),
@@ -564,6 +567,14 @@ export class PiPuppetHub {
       fbModelId &&
       (fbBase !== primaryBaseUrl || fbModelId !== primaryModelId || fallbackApi !== primaryApi)
     ) {
+      const fbLimits = await resolveUpstreamModelLimits({
+        modelId: fbModelId,
+        baseUrl: fbBase,
+        apiKey: fbApiKey,
+        api: fallbackApi,
+        knobs: cfg,
+        modelRuntime,
+      });
       const fbPid = `tttrpge-puppet-fb-${puppet.id}`;
       modelRegistry.registerProvider(fbPid, {
         baseUrl: fbBase,
@@ -577,8 +588,8 @@ export class PiPuppetHub {
             reasoning: false,
             input: ['text'],
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow,
-            maxTokens,
+            contextWindow: fbLimits.piContextWindow,
+            maxTokens: fbLimits.piMaxTokens,
             samplingParams: { temperature: cfg?.temperature ?? 0.8 },
           },
         ],
@@ -925,6 +936,48 @@ export class PiPuppetHub {
         injectedCount += 1;
       } catch {
         // ignore
+      }
+    }
+    return injectedCount;
+  }
+
+  /**
+   * Injects an IC-safe environmental / prop / board signal emitted by a right-hand custom widget
+   * into active Puppet Pi sessions (strictly framed in-character, zero OOC or meta leakage).
+   */
+  async injectWidgetEvent(
+    projectId: string,
+    params: {
+      widgetId: string;
+      widgetTitle: string;
+      action: string;
+      summary: string;
+      payload?: Record<string, unknown>;
+      targetPuppetId?: string;
+    }
+  ): Promise<number> {
+    let injectedCount = 0;
+    for (const managed of this.sessions.values()) {
+      if (managed.projectId !== projectId) continue;
+      if (params.targetPuppetId && managed.puppetId !== params.targetPuppetId) continue;
+      try {
+        await managed.session.sendCustomMessage(
+          {
+            customType: 'widget_stage_event',
+            content: `[场景道具与环境动态 · 来自「${params.widgetTitle}」]\n${params.summary}`,
+            display: true,
+            details: {
+              widgetId: params.widgetId,
+              action: params.action,
+              payload: params.payload || {},
+              injectedAt: new Date().toISOString(),
+            },
+          },
+          { triggerTurn: false }
+        );
+        injectedCount += 1;
+      } catch {
+        // ignore individual session error
       }
     }
     return injectedCount;

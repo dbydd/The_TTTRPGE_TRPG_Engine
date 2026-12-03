@@ -63,6 +63,11 @@ export const WorkbenchModals: React.FC = () => {
           onInspectPuppet={workspaceVM.inspectPuppet}
           onCreateAgent={managementVM.createAgent}
           onCreatePuppet={managementVM.createPuppet}
+          onListSharedAgents={() => managementVM.listSharedAgents()}
+          onMountSharedAgent={(sharedId, mode) =>
+            managementVM.mountSharedAgent(sharedId, { mode })
+          }
+          onImportAgentBundle={(bundle) => managementVM.importAgentBundle({ bundle })}
           onClose={workspaceVM.closeRoster}
         />
       )}

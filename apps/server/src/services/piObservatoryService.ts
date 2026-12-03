@@ -4,6 +4,7 @@ import type { ProjectManager } from '../db/projectManager';
 import { loadAgentStablePrefixFiles } from '../engine/contextFiles';
 import { evaluateFsAccess } from '../engine/fsPolicy';
 import type { PiSessionHub } from '../engine/piSessionHub';
+import { findNewestPiSessionJsonl, resolveAgentPiSessionDir } from '../engine/sharedAgentVault';
 import type {
   AgentContextFileItem,
   AgentPiInspection,
@@ -24,6 +25,9 @@ const TRPG_TOOLS = new Set([
   'resolve_pending_check',
   'direct_puppet',
   'create_channel',
+  'dispatch_widget_event',
+  'search_my_history',
+  'read_my_history',
 ]);
 
 function truncateText(text: string, maxChars: number): string {
@@ -89,23 +93,18 @@ function groupActiveTools(toolNames: string[]): AgentPiToolGroups {
   return groups;
 }
 
-function findNewestSessionFile(projectDir: string, agentId: string): string | null {
-  const sessionDir = path.join(projectDir, 'players', agentId, '.pi-sessions');
-  if (!fs.existsSync(sessionDir)) return null;
-  try {
-    const candidates = fs
-      .readdirSync(sessionDir, { withFileTypes: true })
-      .filter((d) => d.isFile() && d.name.endsWith('.jsonl'))
-      .map((d) => {
-        const fullPath = path.join(sessionDir, d.name);
-        const stat = fs.statSync(fullPath);
-        return { fullPath, mtimeMs: stat.mtimeMs };
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return candidates[0]?.fullPath ?? null;
-  } catch {
-    return null;
+function findNewestSessionFile(
+  projectDir: string,
+  camp: CampaignSnapshot,
+  agent: PiAgentProfile
+): string | null {
+  const resolved = resolveAgentPiSessionDir(projectDir, camp, agent);
+  const newest = findNewestPiSessionJsonl(resolved.sessionDir);
+  if (newest) return newest;
+  if (resolved.isShared) {
+    return findNewestPiSessionJsonl(path.join(projectDir, 'players', agent.id, '.pi-sessions'));
   }
+  return null;
 }
 
 function resolveTriggerTitle(customType: string | undefined, details: Record<string, unknown>): string {
@@ -127,6 +126,10 @@ function resolveTriggerTitle(customType: string | undefined, details: Record<str
       return '同桌接麦唤醒';
     case 'trpg_session_bootstrap':
       return '初始历史同步';
+    case 'trpg_campaign_switch':
+      return '跨团换桌同步';
+    case 'trpg_compaction_history_hint':
+      return '压缩后历史档案索引';
     default:
       return customType ? `自定义注入 · ${customType}` : '自定义消息注入';
   }
@@ -136,6 +139,7 @@ function buildBaselineToolsForColdAgent(
   agent: PiAgentProfile,
   codemodeEnabled: boolean,
   codemodeMode: 'on' | 'only',
+  bashEnabled: boolean,
   hindsightEnabled: boolean
 ): string[] {
   if (agent.kind === 'human_pl') return [];
@@ -148,10 +152,14 @@ function buildBaselineToolsForColdAgent(
     'ls',
     'find',
     'grep',
+    ...(bashEnabled ? ['bash'] : []),
     'post_table_message',
     ...(agent.kind !== 'kp' ? ['resolve_pending_check'] : []),
     'direct_puppet',
     'create_channel',
+    'dispatch_widget_event',
+    'search_my_history',
+    'read_my_history',
   ];
   if (agent.kind === 'kp') {
     tools.push('kp_narrate', 'kp_dice', 'kp_checkpoint');
@@ -601,6 +609,7 @@ function collectContextFiles(params: {
   // 5. Role-projected readable project files (dynamically filtered by Host fsPolicy ACL!)
   const fsCtx = { projectDir, cwd: projectDir, camp, agent };
   const candidateCoreFiles: Array<{ rel: string; label: string; maxChars: number }> = [
+    { rel: 'llmwiki/INDEX.md', label: '本地知识库索引 (llmwiki/INDEX.md)', maxChars: 12000 },
     { rel: 'handouts/rules.json', label: '规则手账 (handouts/rules.json)', maxChars: 8000 },
     { rel: 'map/zones.json', label: '迷雾地图 (map/zones.json)', maxChars: 8000 },
     ...(agent.kind !== 'kp' && agent.boundPuppetId
@@ -706,7 +715,7 @@ export class PiObservatoryService {
 
     const resolvedSessionFile =
       (runtime.sessionFile && fs.existsSync(runtime.sessionFile) ? runtime.sessionFile : null) ||
-      findNewestSessionFile(projectDir, agent.id);
+      findNewestSessionFile(projectDir, camp, agent);
 
     const parsed = resolvedSessionFile
       ? parseSessionTranscript(resolvedSessionFile, {
@@ -733,6 +742,7 @@ export class PiObservatoryService {
               agent,
               runtime.capabilities.codemodeEnabled,
               runtime.capabilities.codemodeMode,
+              runtime.capabilities.bashEnabled,
               runtime.capabilities.hindsightRag.enabled
             ),
             ...parsed.transcriptTools.filter((t) => t.startsWith('mcp__')),
@@ -747,9 +757,11 @@ export class PiObservatoryService {
       firewallBlocked,
     });
 
-    const relSessionFile = resolvedSessionFile
-      ? path.relative(projectDir, resolvedSessionFile)
-      : null;
+    const relSessionFile = (() => {
+      if (!resolvedSessionFile) return null;
+      const rel = path.relative(projectDir, resolvedSessionFile);
+      return rel.startsWith('..') || path.isAbsolute(rel) ? resolvedSessionFile : rel;
+    })();
 
     let lastUpdatedAt: string | null = null;
     if (resolvedSessionFile) {
@@ -806,6 +818,9 @@ export class PiObservatoryService {
       capabilities: {
         codemodeEnabled: runtime.capabilities.codemodeEnabled,
         codemodeMode: runtime.capabilities.codemodeMode,
+        bashEnabled: runtime.capabilities.bashEnabled,
+        assetsUploadsDir: runtime.capabilities.assetsUploadsDir,
+        llmwikiDir: runtime.capabilities.llmwikiDir,
         mcpServers: runtime.capabilities.mcpServers,
         mcpErrors: runtime.capabilities.mcpErrors,
         configuredExtensionPaths: runtime.capabilities.configuredExtensionPaths,

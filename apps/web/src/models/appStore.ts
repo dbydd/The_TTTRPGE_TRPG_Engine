@@ -9,14 +9,23 @@ import type {
   PiAgentProfile,
   PuppetControlMode,
   StageEntry,
+  StagePlayMode,
   StorageSummary,
   UserRole,
+  WidgetHostDispatchEvent,
+  WidgetTemplateMeta,
 } from '../types/trpg';
 import type { CampaignPayload } from './campaignRepository';
 
 export interface MobileBridgeNotice {
   text: string;
   targetTab: MobileTabId;
+}
+
+export interface PendingUserTableTrigger {
+  channelId: string;
+  authorId: string;
+  body: string;
 }
 
 export interface AppModelState {
@@ -34,7 +43,21 @@ export interface AppModelState {
   aiPaused: boolean;
   isBusy: boolean;
   freeChatRunning: boolean;
+  stagePlayMode: StagePlayMode;
+  stageAutoPlaying: boolean;
+  stageAutoBeatCount: number;
   highlightedStageId: string | null;
+  /** Message IDs newly produced in the current round, keyed by channelId */
+  roundNewTableMessageIds: Record<string, string[]>;
+  /** Stage entry IDs newly produced in the current round */
+  roundNewStageEntryIds: string[];
+  /** Baseline IDs already observed so only newly arriving messages trigger current-round dots */
+  knownTableMessageIds: string[];
+  knownStageEntryIds: string[];
+  /** When true, the next new Stage arrival clears previous Stage round dots before lighting up */
+  stageRoundRolloverArmed: boolean;
+  /** Matches the server-echoed copy of the user's own sendMessage so it stays an anchor without a dot */
+  pendingUserTableTrigger: PendingUserTableTrigger | null;
   inspectedPromptEntry: StageEntry | null;
   inspectedPuppetId: string | null;
   inspectedAgentId: string | null;
@@ -43,16 +66,11 @@ export interface AppModelState {
   exportOpen: boolean;
   rosterOpen: boolean;
   agentLiveTraces: Record<string, AgentLiveTraceState>;
+  widgetTemplates: WidgetTemplateMeta[];
+  lastWidgetDispatchEvent: WidgetHostDispatchEvent | null;
 }
 
 const VALID_MOBILE_TABS: ReadonlyArray<MobileTabId> = ['stage', 'table', 'canvas'];
-const VALID_CANVAS_TABS: ReadonlyArray<CanvasTabId> = [
-  'rules',
-  'quests',
-  'map',
-  'status',
-  'sandbox',
-];
 
 export function readInitialTabsFromSearch(search?: string): {
   mobileTab: MobileTabId;
@@ -66,16 +84,176 @@ export function readInitialTabsFromSearch(search?: string): {
         : '';
   const params = query ? new URLSearchParams(query) : null;
   const rawMobile = params?.get('mobileTab') as MobileTabId | null;
-  const rawCanvas = params?.get('canvasTab') as CanvasTabId | null;
+  const rawCanvas = params?.get('canvasTab') ?? params?.get('widget') ?? '';
 
   return {
     mobileTab: rawMobile && VALID_MOBILE_TABS.includes(rawMobile) ? rawMobile : 'stage',
-    canvasTab: rawCanvas && VALID_CANVAS_TABS.includes(rawCanvas) ? rawCanvas : 'rules',
+    canvasTab: rawCanvas.trim(),
+  };
+}
+
+function isOptimisticMessageId(id: string): boolean {
+  return id.startsWith('ooc-opt-');
+}
+
+function collectKnownTableIds(campaign: CampaignSnapshot | null | undefined): string[] {
+  if (!campaign) return [];
+  return campaign.tableMessages
+    .map((m) => m.id)
+    .filter((id) => !isOptimisticMessageId(id));
+}
+
+function collectKnownStageIds(campaign: CampaignSnapshot | null | undefined): string[] {
+  if (!campaign) return [];
+  return campaign.stageEntries.map((e) => e.id);
+}
+
+export function reconcileRoundHighlights(
+  prev: AppModelState,
+  next: AppModelState
+): AppModelState {
+  if (Object.is(prev.campaign, next.campaign)) return next;
+  const nextCamp = next.campaign;
+  if (!nextCamp) {
+    return {
+      ...next,
+      roundNewTableMessageIds: {},
+      roundNewStageEntryIds: [],
+      knownTableMessageIds: [],
+      knownStageEntryIds: [],
+      stageRoundRolloverArmed: false,
+      pendingUserTableTrigger: null,
+    };
+  }
+
+  const isInitialOrProjectSwitch =
+    prev.campaign === null || prev.campaign.id !== nextCamp.id;
+  if (isInitialOrProjectSwitch) {
+    return {
+      ...next,
+      roundNewTableMessageIds: {},
+      roundNewStageEntryIds: [],
+      knownTableMessageIds: collectKnownTableIds(nextCamp),
+      knownStageEntryIds: collectKnownStageIds(nextCamp),
+      stageRoundRolloverArmed: false,
+      pendingUserTableTrigger: null,
+    };
+  }
+
+  // ---- Table messages reconciliation ----
+  const knownTableSet = new Set(next.knownTableMessageIds);
+  const currentTableIdSet = new Set<string>();
+  const nextKnownTable = [...next.knownTableMessageIds];
+  let pendingTrigger = next.pendingUserTableTrigger;
+
+  const addedTableByChannel = new Map<string, string[]>();
+  for (const msg of nextCamp.tableMessages) {
+    if (isOptimisticMessageId(msg.id)) continue;
+    currentTableIdSet.add(msg.id);
+    if (knownTableSet.has(msg.id)) continue;
+
+    knownTableSet.add(msg.id);
+    nextKnownTable.push(msg.id);
+
+    if (
+      pendingTrigger &&
+      msg.channel === pendingTrigger.channelId &&
+      msg.authorId === pendingTrigger.authorId &&
+      msg.body.trim() === pendingTrigger.body
+    ) {
+      pendingTrigger = null;
+      continue;
+    }
+
+    const bucket = addedTableByChannel.get(msg.channel) ?? [];
+    bucket.push(msg.id);
+    addedTableByChannel.set(msg.channel, bucket);
+  }
+
+  let tableRoundChanged =
+    nextKnownTable.length !== next.knownTableMessageIds.length ||
+    pendingTrigger !== next.pendingUserTableTrigger;
+
+  const nextRoundTable: Record<string, string[]> = {};
+  const validChannelIds = new Set(nextCamp.channels.map((c) => c.id));
+  const allChannels = new Set<string>([
+    ...Object.keys(next.roundNewTableMessageIds),
+    ...addedTableByChannel.keys(),
+  ]);
+  for (const chId of allChannels) {
+    if (!validChannelIds.has(chId)) {
+      tableRoundChanged = true;
+      continue;
+    }
+    const existing = (next.roundNewTableMessageIds[chId] ?? []).filter((id) =>
+      currentTableIdSet.has(id)
+    );
+    const added = addedTableByChannel.get(chId) ?? [];
+    const merged = added.length > 0 ? [...existing, ...added] : existing;
+    if (merged.length > 0) {
+      nextRoundTable[chId] = merged;
+    }
+    const prevList = next.roundNewTableMessageIds[chId] ?? [];
+    if (
+      merged.length !== prevList.length ||
+      merged.some((id, idx) => prevList[idx] !== id)
+    ) {
+      tableRoundChanged = true;
+    }
+  }
+
+  // ---- Stage entries reconciliation ----
+  const knownStageSet = new Set(next.knownStageEntryIds);
+  const currentStageIdSet = new Set<string>();
+  const nextKnownStage = [...next.knownStageEntryIds];
+  const addedStageIds: string[] = [];
+
+  for (const entry of nextCamp.stageEntries) {
+    currentStageIdSet.add(entry.id);
+    if (knownStageSet.has(entry.id)) continue;
+    knownStageSet.add(entry.id);
+    nextKnownStage.push(entry.id);
+    if (entry.modelUsed === 'Human Manual IC') continue;
+    addedStageIds.push(entry.id);
+  }
+
+  let stageRolloverArmed = next.stageRoundRolloverArmed;
+  let baseRoundStage = next.roundNewStageEntryIds.filter((id) => currentStageIdSet.has(id));
+  if (stageRolloverArmed && addedStageIds.length > 0) {
+    baseRoundStage = [];
+    stageRolloverArmed = false;
+  }
+  const nextRoundStage =
+    addedStageIds.length > 0 ? [...baseRoundStage, ...addedStageIds] : baseRoundStage;
+
+  const stageRoundChanged =
+    nextKnownStage.length !== next.knownStageEntryIds.length ||
+    stageRolloverArmed !== next.stageRoundRolloverArmed ||
+    nextRoundStage.length !== next.roundNewStageEntryIds.length ||
+    nextRoundStage.some((id, idx) => next.roundNewStageEntryIds[idx] !== id);
+
+  if (!tableRoundChanged && !stageRoundChanged) return next;
+
+  return {
+    ...next,
+    roundNewTableMessageIds: tableRoundChanged ? nextRoundTable : next.roundNewTableMessageIds,
+    roundNewStageEntryIds: stageRoundChanged ? nextRoundStage : next.roundNewStageEntryIds,
+    knownTableMessageIds:
+      nextKnownTable.length !== next.knownTableMessageIds.length
+        ? nextKnownTable
+        : next.knownTableMessageIds,
+    knownStageEntryIds:
+      nextKnownStage.length !== next.knownStageEntryIds.length
+        ? nextKnownStage
+        : next.knownStageEntryIds,
+    stageRoundRolloverArmed: stageRolloverArmed,
+    pendingUserTableTrigger: pendingTrigger,
   };
 }
 
 export function createDefaultAppState(initial?: Partial<AppModelState>): AppModelState {
   const tabs = readInitialTabsFromSearch();
+  const initialCampaign = initial?.campaign ?? null;
   return {
     campaign: null,
     checkpoints: [],
@@ -91,7 +269,16 @@ export function createDefaultAppState(initial?: Partial<AppModelState>): AppMode
     aiPaused: false,
     isBusy: false,
     freeChatRunning: false,
+    stagePlayMode: 'multi_4',
+    stageAutoPlaying: false,
+    stageAutoBeatCount: 0,
     highlightedStageId: null,
+    roundNewTableMessageIds: {},
+    roundNewStageEntryIds: [],
+    knownTableMessageIds: collectKnownTableIds(initialCampaign),
+    knownStageEntryIds: collectKnownStageIds(initialCampaign),
+    stageRoundRolloverArmed: false,
+    pendingUserTableTrigger: null,
     inspectedPromptEntry: null,
     inspectedPuppetId: null,
     inspectedAgentId: null,
@@ -100,6 +287,8 @@ export function createDefaultAppState(initial?: Partial<AppModelState>): AppMode
     exportOpen: false,
     rosterOpen: false,
     agentLiveTraces: {},
+    widgetTemplates: [],
+    lastWidgetDispatchEvent: null,
     ...initial,
   };
 }
@@ -107,12 +296,129 @@ export function createDefaultAppState(initial?: Partial<AppModelState>): AppMode
 export function createAppModelStore(
   initial?: Partial<AppModelState>
 ): ObservableStore<AppModelState> {
-  return createObservableStore<AppModelState>(createDefaultAppState(initial));
+  const baseStore = createObservableStore<AppModelState>(createDefaultAppState(initial));
+  return {
+    getState: baseStore.getState,
+    subscribe: baseStore.subscribe,
+    setState: (updater) => {
+      baseStore.setState((prev) => {
+        let candidate: AppModelState;
+        if (typeof updater === 'function') {
+          candidate = updater(prev);
+        } else {
+          const keys = Object.keys(updater) as Array<keyof AppModelState>;
+          let changed = false;
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            if (!Object.is(prev[key], updater[key])) {
+              changed = true;
+              break;
+            }
+          }
+          if (!changed) return prev;
+          candidate = { ...prev, ...updater };
+        }
+        if (Object.is(candidate, prev)) return prev;
+        return reconcileRoundHighlights(prev, candidate);
+      });
+    },
+  };
+}
+
+export function beginTableRound(
+  store: ObservableStore<AppModelState>,
+  channelId: string,
+  userTrigger?: PendingUserTableTrigger | null
+): void {
+  store.setState((prev) => {
+    const nextRoundTable = { ...prev.roundNewTableMessageIds };
+    delete nextRoundTable[channelId];
+    return {
+      ...prev,
+      roundNewTableMessageIds: nextRoundTable,
+      stageRoundRolloverArmed: true,
+      pendingUserTableTrigger: userTrigger ?? null,
+    };
+  });
+}
+
+export function beginStageRound(store: ObservableStore<AppModelState>): void {
+  store.setState((prev) => ({
+    ...prev,
+    roundNewStageEntryIds: [],
+    stageRoundRolloverArmed: false,
+  }));
+}
+
+export function resetRoundHighlights(
+  store: ObservableStore<AppModelState>,
+  campaign: CampaignSnapshot | null
+): void {
+  store.setState((prev) => ({
+    ...prev,
+    roundNewTableMessageIds: {},
+    roundNewStageEntryIds: [],
+    knownTableMessageIds: collectKnownTableIds(campaign),
+    knownStageEntryIds: collectKnownStageIds(campaign),
+    stageRoundRolloverArmed: false,
+    pendingUserTableTrigger: null,
+  }));
+}
+
+export function clearTableRoundHighlights(
+  store: ObservableStore<AppModelState>,
+  channelId: string
+): void {
+  store.setState((prev) => {
+    if (!prev.roundNewTableMessageIds[channelId]?.length) return prev;
+    const nextRoundTable = { ...prev.roundNewTableMessageIds };
+    delete nextRoundTable[channelId];
+    return { ...prev, roundNewTableMessageIds: nextRoundTable };
+  });
+}
+
+export function dismissTableMessageHighlight(
+  store: ObservableStore<AppModelState>,
+  channelId: string,
+  messageId: string
+): void {
+  store.setState((prev) => {
+    const cur = prev.roundNewTableMessageIds[channelId];
+    if (!cur || !cur.includes(messageId)) return prev;
+    const filtered = cur.filter((id) => id !== messageId);
+    const nextRoundTable = { ...prev.roundNewTableMessageIds };
+    if (filtered.length > 0) {
+      nextRoundTable[channelId] = filtered;
+    } else {
+      delete nextRoundTable[channelId];
+    }
+    return { ...prev, roundNewTableMessageIds: nextRoundTable };
+  });
+}
+
+export function clearStageRoundHighlights(store: ObservableStore<AppModelState>): void {
+  store.setState((prev) =>
+    prev.roundNewStageEntryIds.length > 0 ? { ...prev, roundNewStageEntryIds: [] } : prev
+  );
+}
+
+export function dismissStageEntryHighlight(
+  store: ObservableStore<AppModelState>,
+  entryId: string
+): void {
+  store.setState((prev) => {
+    if (!prev.roundNewStageEntryIds.includes(entryId)) return prev;
+    return {
+      ...prev,
+      roundNewStageEntryIds: prev.roundNewStageEntryIds.filter((id) => id !== entryId),
+    };
+  });
 }
 
 export function applyServerPayload(
   store: ObservableStore<AppModelState>,
-  payload: CampaignPayload
+  payload: CampaignPayload,
+  options?: { resetRoundBaseline?: boolean }
 ): void {
   store.setState((prev) => {
     const nextZones = payload.campaign.zones;
@@ -126,6 +432,17 @@ export function applyServerPayload(
     const projectChanged =
       prev.campaign !== null && prev.campaign.id !== payload.campaign.id;
 
+    const nextWidgets = payload.campaign.widgets ?? [];
+    const nextCanvasTab =
+      payload.campaign.activeWidgetId &&
+      nextWidgets.some((w) => w.id === payload.campaign.activeWidgetId)
+        ? payload.campaign.activeWidgetId
+        : prev.canvasTab && nextWidgets.some((w) => w.id === prev.canvasTab)
+          ? prev.canvasTab
+          : nextWidgets[0]?.id || '';
+
+    const shouldResetBaseline = Boolean(options?.resetRoundBaseline);
+
     return {
       ...prev,
       campaign: payload.campaign,
@@ -135,7 +452,18 @@ export function applyServerPayload(
       storage: payload.storage ?? prev.storage,
       selectedZoneId: nextSelectedZoneId,
       activeChannelId: nextActiveChannelId,
+      canvasTab: nextCanvasTab,
       agentLiveTraces: projectChanged ? {} : prev.agentLiveTraces,
+      ...(shouldResetBaseline
+        ? {
+            roundNewTableMessageIds: {},
+            roundNewStageEntryIds: [],
+            knownTableMessageIds: collectKnownTableIds(payload.campaign),
+            knownStageEntryIds: collectKnownStageIds(payload.campaign),
+            stageRoundRolloverArmed: false,
+            pendingUserTableTrigger: null,
+          }
+        : {}),
     };
   });
 }

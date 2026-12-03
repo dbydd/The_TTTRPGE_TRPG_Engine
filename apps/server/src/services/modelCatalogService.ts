@@ -4,6 +4,10 @@ import {
   resolveModelProtocol,
   stripBaseUrlVersion,
 } from '../engine/providerProtocol';
+import {
+  extractPricingFromModelRecord,
+  recordUpstreamModelLimits,
+} from '../engine/upstreamModelLimits';
 import type {
   CampaignSnapshot,
   DiscoveredModel,
@@ -153,13 +157,27 @@ function parseModelRecord(
   const displayName = String(m.display_name || m.name || id).trim() || id;
   const ownedBy = typeof m.owned_by === 'string' && m.owned_by.trim() ? m.owned_by.trim() : undefined;
 
+  const topProvider =
+    m.top_provider && typeof m.top_provider === 'object'
+      ? (m.top_provider as Record<string, unknown>)
+      : undefined;
   const contextWindow = firstPositiveNumber(
+    topProvider?.context_length,
     m.context_window,
     m.context_length,
     m.max_model_len,
     m.max_input_tokens
   );
-  const maxOutputTokens = firstPositiveNumber(m.max_output_tokens, m.max_tokens);
+  const maxOutputTokens = firstPositiveNumber(
+    topProvider?.max_completion_tokens,
+    m.max_output_tokens,
+    m.max_completion_tokens,
+    m.max_tokens
+  );
+  const pricing = extractPricingFromModelRecord(m);
+  if (contextWindow || maxOutputTokens || pricing) {
+    recordUpstreamModelLimits(provider.baseUrl, id, { contextWindow, maxOutputTokens, pricing });
+  }
 
   const modalities =
     m.modalities && typeof m.modalities === 'object'

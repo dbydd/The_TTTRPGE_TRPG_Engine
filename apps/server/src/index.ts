@@ -246,7 +246,13 @@ piHub = new PiSessionHub({
   onPendingCheckCreated: (projectId, check) => {
     campaignDirector.pushPendingCheck(projectId, check);
   },
+  broadcastWidgetEvent: (event) => {
+    realtime.broadcastWidgetEvent(event);
+  },
 });
+realtime.setTelemetryOverrideProvider((projectId, agentId) =>
+  piHub.getAgentLiveTelemetryOverride(projectId, agentId)
+);
 
 projectWatcher = new ProjectWatcherService({
   projects,

@@ -10,19 +10,23 @@ import {
   Copy,
   Cpu,
   Database,
+  Download,
   Eye,
   FileCode2,
   FilePlus2,
   FolderOpen,
   Layers,
+  Link2,
   Lock,
   Radio,
   RefreshCw,
   Save,
   Search,
+  Share2,
   ShieldAlert,
   Sparkles,
   Terminal,
+  Unlink,
   UserCog,
   Wrench,
   X,
@@ -35,8 +39,10 @@ import {
   useAgentWorkbenchSelector,
   useAgentWorkbenchViewModel,
   useAppSelector,
+  useManagementViewModel,
   type AgentTimelineFilter,
 } from '../viewmodels';
+import { formatTokensCompact, formatUsdCost } from './AgentTelemetryPopover';
 import { ModelPickerModal } from './ModelPickerModal';
 import type {
   AgentContextFileItem,
@@ -252,9 +258,15 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
   const [newFileName, setNewFileName] = useState('');
 
   // MCP, Tools & Extensions state
+  const managementVM = useManagementViewModel();
   const [codemodeOverride, setCodemodeOverride] = useState<'inherit' | 'on' | 'off'>(
     agent.codemodeEnabled === true ? 'on' : agent.codemodeEnabled === false ? 'off' : 'inherit'
   );
+  const [bashOverride, setBashOverride] = useState<'inherit' | 'on' | 'off'>(
+    agent.bashEnabled === true ? 'on' : agent.bashEnabled === false ? 'off' : 'inherit'
+  );
+  const [sharedIdDraft, setSharedIdDraft] = useState(agent.sharedRef?.sharedId || '');
+  const [linkSharedOnPublish, setLinkSharedOnPublish] = useState(true);
   const [showRawMcpEditor, setShowRawMcpEditor] = useState(false);
   const [agentMcpJson, setAgentMcpJson] = useState('');
   const [agentMcpErr, setAgentMcpErr] = useState('');
@@ -307,6 +319,10 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
     setCodemodeOverride(
       agent.codemodeEnabled === true ? 'on' : agent.codemodeEnabled === false ? 'off' : 'inherit'
     );
+    setBashOverride(
+      agent.bashEnabled === true ? 'on' : agent.bashEnabled === false ? 'off' : 'inherit'
+    );
+    setSharedIdDraft(agent.sharedRef?.sharedId || '');
     setAgentMcpJson(
       agent.mcpServers && Object.keys(agent.mcpServers).length > 0
         ? JSON.stringify(agent.mcpServers, null, 2)
@@ -565,10 +581,11 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
       await wbVM.saveAgentConfig(agent.id, {
         codemodeEnabled:
           codemodeOverride === 'inherit' ? null : codemodeOverride === 'on',
+        bashEnabled: bashOverride === 'inherit' ? null : bashOverride === 'on',
         plugins: nextPlugins,
         ...(parsedMcp !== undefined ? { mcpServers: parsedMcp } : {}),
       });
-      setToast({ text: `已更新 ${agent.name} 的 CodeMode、MCP 与 Pi 扩展配置` });
+      setToast({ text: `已更新 ${agent.name} 的沙箱、Bash、MCP 与 Pi 扩展配置` });
     } catch (err) {
       setToast({ text: `保存失败：${String(err)}`, isError: true });
     } finally {
@@ -956,16 +973,28 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                     </div>
 
                     <div className="agent-wb-kpi-card">
-                      <div className="agent-wb-kpi-label">上下文与 Token</div>
+                      <div className="agent-wb-kpi-label">上下文、缓存与开销</div>
                       <div className="agent-wb-kpi-value tabular">
-                        {processInfo
-                          ? `${processInfo.totalEntries} 条 · ~${formatTokenCount(processInfo.estimatedContextTokens)}`
-                          : '—'}
+                        {agent.telemetry
+                          ? `${formatTokensCompact(agent.telemetry.contextTokens)}${
+                              agent.telemetry.contextWindow
+                                ? ` / ${formatTokensCompact(agent.telemetry.contextWindow)}`
+                                : ''
+                            } · ${formatUsdCost(agent.telemetry.totals.costUsd)}`
+                          : processInfo
+                            ? `${processInfo.totalEntries} 条 · ~${formatTokenCount(processInfo.estimatedContextTokens)}`
+                            : '—'}
                       </div>
                       <div className="agent-wb-kpi-sub tabular">
-                        {processInfo
-                          ? `压缩 ${processInfo.compactionCount} 次 · 累计 ${formatTokenCount(processInfo.usageSummary.input)} in / ${formatTokenCount(processInfo.usageSummary.output)} out`
-                          : '等待会话数据'}
+                        {agent.telemetry
+                          ? `缓存命中 ${
+                              agent.telemetry.totals.cacheHitRate !== null
+                                ? `${agent.telemetry.totals.cacheHitRate.toFixed(1)}%`
+                                : '—'
+                            } · 压缩 ${agent.telemetry.compactionCount} 次 · ${formatTokensCompact(agent.telemetry.totals.totalTokens)} tok`
+                          : processInfo
+                            ? `压缩 ${processInfo.compactionCount} 次 · 累计 ${formatTokenCount(processInfo.usageSummary.input)} in / ${formatTokenCount(processInfo.usageSummary.output)} out`
+                            : '等待会话数据'}
                       </div>
                     </div>
 
@@ -1754,16 +1783,15 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                         <div className="agent-wb-knob-grid">
                           <div className="field-group">
                             <label className="field-label">
-                              单次输出上限 (max_tokens，0=不限)
+                              单次输出上限 (max_tokens，留空=上游默认)
                             </label>
                             <input
                               className="s-input is-mono"
                               style={{ maxWidth: 'none', width: '100%' }}
                               type="number"
                               min={0}
-                              max={1000000}
                               step={1024}
-                              placeholder={`默认 ${agent.kind === 'kp' ? 8192 : 4096}`}
+                              placeholder="留空沿用上游模型默认（不传限制）"
                               value={llm.maxTokens ?? ''}
                               onChange={(e) =>
                                 setLlm({
@@ -1775,15 +1803,14 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                             />
                           </div>
                           <div className="field-group">
-                            <label className="field-label">覆盖上下文历史条数（0=全量）</label>
+                            <label className="field-label">覆盖上下文历史条数（留空=不限制）</label>
                             <input
                               className="s-input is-mono"
                               style={{ maxWidth: 'none', width: '100%' }}
                               type="number"
                               min={0}
-                              max={500}
                               step={1}
-                              placeholder="默认最近 24 条"
+                              placeholder="留空不限制（由上游模型窗口托管）"
                               value={llm.contextWindowMessages ?? ''}
                               onChange={(e) =>
                                 setLlm({
@@ -1795,15 +1822,14 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                             />
                           </div>
                           <div className="field-group">
-                            <label className="field-label">上下文字符预算 (max_chars)</label>
+                            <label className="field-label">上下文字符预算 (max_chars，留空=上游默认)</label>
                             <input
                               className="s-input is-mono"
                               style={{ maxWidth: 'none', width: '100%' }}
                               type="number"
                               min={1000}
-                              max={4000000}
                               step={10000}
-                              placeholder="留空不裁剪"
+                              placeholder="留空沿用上游模型默认窗口，不裁剪"
                               value={llm.contextMaxChars ?? ''}
                               onChange={(e) =>
                                 setLlm({
@@ -2101,27 +2127,39 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                  ============================================================ */}
               {activeTab === 'mcp' && (
                 <>
-                  {/* CodeMode QuickJS-WASI Card */}
+                  {/* CodeMode & Bash Execution Sandbox Card */}
                   <div className="s-section">
                     <div className="s-section-head">
-                      <h4 className="s-section-title">CodeMode QuickJS-WASI 安全沙盒</h4>
-                      <span
-                        className={`s-status-pill ${capabilities?.codemodeEnabled ? 'is-ok' : ''}`}
-                      >
-                        生效状态：
-                        {capabilities
-                          ? capabilities.codemodeEnabled
-                            ? `开启 (${capabilities.codemodeMode})`
-                            : '已关闭'
-                          : '待读取'}
-                      </span>
+                      <h4 className="s-section-title">沙箱（CodeMode）与 Bash 终端执行策略</h4>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <span
+                          className={`s-status-pill ${capabilities?.codemodeEnabled ? 'is-ok' : ''}`}
+                        >
+                          沙箱：
+                          {capabilities
+                            ? capabilities.codemodeEnabled
+                              ? `开启 (${capabilities.codemodeMode})`
+                              : '已关闭'
+                            : '待读取'}
+                        </span>
+                        <span
+                          className={`s-status-pill ${capabilities?.bashEnabled ? 'is-ok' : ''}`}
+                        >
+                          Bash：
+                          {capabilities
+                            ? capabilities.bashEnabled
+                              ? '开启'
+                              : '已关闭'
+                            : '待读取'}
+                        </span>
+                      </div>
                     </div>
                     <div className="s-card">
                       <div className="s-row">
                         <div className="s-row-info">
-                          <div className="s-row-label">该 Agent 的 CodeMode 策略覆写</div>
+                          <div className="s-row-label">该 Agent 的 CodeMode 沙箱覆写</div>
                           <div className="s-row-desc">
-                            决定该成员是否可在沙盒内编写 JS 脚本批量编排工具与调用 MCP。
+                            决定该成员是否可在 QuickJS-WASI 沙盒内编写脚本批量编排工具与调用 MCP。
                           </div>
                         </div>
                         <div className="s-row-ctrl">
@@ -2134,6 +2172,38 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                               { value: 'off', label: '单独关闭' },
                             ]}
                           />
+                        </div>
+                      </div>
+                      <div className="s-row">
+                        <div className="s-row-info">
+                          <div className="s-row-label">该 Agent 的 Bash 终端权限覆写</div>
+                          <div className="s-row-desc">
+                            即使全局关闭 Bash，也可仅对此 Agent 单独启用（仍受宿主机凭据、SQLite 与跨角色防火墙约束）。
+                          </div>
+                        </div>
+                        <div className="s-row-ctrl">
+                          <SegmentedControl<'inherit' | 'on' | 'off'>
+                            value={bashOverride}
+                            onChange={setBashOverride}
+                            options={[
+                              { value: 'inherit', label: '跟随全局' },
+                              { value: 'on', label: '强制开启' },
+                              { value: 'off', label: '单独关闭' },
+                            ]}
+                          />
+                        </div>
+                      </div>
+                      <div className="s-row">
+                        <div className="s-row-info">
+                          <div className="s-row-label">沙箱内共享目录映射（素材库 &amp; 本地 LLMWiki）</div>
+                          <div className="s-row-desc omp-mono">
+                            素材库：{capabilities?.assetsUploadsDir || 'assets/uploads/'}（MCP 生图落盘或返回图像自动收录）
+                            <br />
+                            知识库：{capabilities?.llmwikiDir || 'llmwiki/'}（可读写 INDEX.md 与页面）
+                          </div>
+                        </div>
+                        <div className="s-row-ctrl">
+                          <span className="s-status-pill is-ok">已挂载</span>
                         </div>
                       </div>
                     </div>
@@ -2607,6 +2677,146 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                           value={bio}
                           onChange={(e) => setBio(e.target.value)}
                         />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Portable Card+Memory Export & Device-Level Shared Vault Live Reference */}
+                  <div className="s-section">
+                    <div className="s-section-head">
+                      <h4 className="s-section-title">人物卡与记忆导出 / 本机共享目录引用</h4>
+                      {agent.sharedRef?.sharedId ? (
+                        <span className="s-status-pill is-ok">
+                          <Link2 size={11} style={{ marginRight: 4 }} />
+                          共享引用：{agent.sharedRef.sharedId}
+                        </span>
+                      ) : (
+                        <span className="s-status-pill">仅本团独立</span>
+                      )}
+                    </div>
+                    <div className="s-card">
+                      {agent.sharedRef?.sharedId && (
+                        <div className="s-row">
+                          <div className="s-row-info">
+                            <div className="s-row-label">
+                              已绑定跨团共享身份「{agent.sharedRef.sharedId}」
+                            </div>
+                            <div className="s-row-desc">
+                              AGENTS.md、持久 Pi 会话（.pi-sessions：{agent.sharedRef.syncSession === false ? '本团独立' : '跨团实时共享'}）与 Hindsight 私有记忆库（tttrpge-shared-agent-{agent.sharedRef.sharedId}）将与其他引用该身份的战役实时共享。
+                            </div>
+                          </div>
+                          <div className="s-row-ctrl">
+                            <button
+                              type="button"
+                              className="s-chip-btn"
+                              disabled={saving}
+                              onClick={async () => {
+                                setSaving(true);
+                                try {
+                                  await managementVM.updateAgentSharedRef(agent.id, null);
+                                  await wbVM.loadInspection(agent.id, userRole);
+                                  setToast({ text: `已解除「${agent.name}」的共享目录引用，转为本团独立副本` });
+                                } catch (err) {
+                                  setToast({ text: `解绑失败：${String(err)}`, isError: true });
+                                } finally {
+                                  setSaving(false);
+                                }
+                              }}
+                            >
+                              <Unlink size={12} /> 解除引用
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="s-row">
+                        <div className="s-row-info">
+                          <div className="s-row-label">导出便携人物卡与记忆包（.json）</div>
+                          <div className="s-row-desc">
+                            打包导出玩家设定、AGENTS.md、工作区笔记、绑定人偶卡（含 PUPPET.md）、最近会话摘要及 Hindsight 记忆（自动剥离 API 密钥）。
+                          </div>
+                        </div>
+                        <div className="s-row-ctrl">
+                          <button
+                            type="button"
+                            className="s-chip-btn"
+                            disabled={saving}
+                            onClick={async () => {
+                              setSaving(true);
+                              try {
+                                const { bundle } = await managementVM.exportAgentBundle(
+                                  agent.id,
+                                  sharedIdDraft.trim() || undefined
+                                );
+                                const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+                                  type: 'application/json;charset=utf-8',
+                                });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `${agent.name || agent.id}-agent-bundle.json`;
+                                a.click();
+                                URL.revokeObjectURL(url);
+                                setToast({ text: `已导出「${agent.name}」人物卡与记忆包` });
+                              } catch (err) {
+                                setToast({ text: `导出失败：${String(err)}`, isError: true });
+                              } finally {
+                                setSaving(false);
+                              }
+                            }}
+                          >
+                            <Download size={12} /> 导出 JSON 包
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="s-row is-stack">
+                        <div className="s-row-label">发布到本机共享目录（跨战役共享引用）</div>
+                        <div className="s-row-desc">
+                          将人物卡、AGENTS.md、工作区与记忆写入设备共享目录（可在「项目设置 → 存档、知识库与共享目录」指定目录路径）。
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <input
+                            className="s-input"
+                            style={{ minWidth: 180 }}
+                            value={sharedIdDraft}
+                            onChange={(e) => setSharedIdDraft(e.target.value)}
+                            placeholder={`共享 ID（默认按「${agent.name}」生成）`}
+                          />
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
+                            <input
+                              type="checkbox"
+                              checked={linkSharedOnPublish}
+                              onChange={(e) => setLinkSharedOnPublish(e.target.checked)}
+                            />
+                            同时绑定为实时共享引用
+                          </label>
+                          <button
+                            type="button"
+                            className="s-chip-btn is-accent"
+                            disabled={saving}
+                            onClick={async () => {
+                              setSaving(true);
+                              try {
+                                const res = await managementVM.publishAgentToSharedVault(agent.id, {
+                                  sharedId: sharedIdDraft.trim() || undefined,
+                                  linkAsSharedRef: linkSharedOnPublish,
+                                });
+                                setSharedIdDraft(res.sharedId);
+                                await wbVM.loadInspection(agent.id, userRole);
+                                setToast({
+                                  text: `已发布至共享目录 ${res.agentDir}${linkSharedOnPublish ? '，并已绑定实时共享引用' : ''}`,
+                                });
+                              } catch (err) {
+                                setToast({ text: `发布失败：${String(err)}`, isError: true });
+                              } finally {
+                                setSaving(false);
+                              }
+                            }}
+                          >
+                            <Share2 size={12} /> 发布到共享目录
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>

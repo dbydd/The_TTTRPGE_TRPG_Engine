@@ -4,6 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { ensureCampaignContextFiles, SYSTEM_MD_REL } from '../engine/contextFiles';
+import { resolveLlmWikiDir } from '../engine/llmWiki';
+import {
+  resolveAgentPiSessionDir,
+  resolveSharedAgentsVaultDir,
+} from '../engine/sharedAgentVault';
 import { buildDefaultAvatarSvg } from '../services/context';
 import type {
   AssetItem,
@@ -52,6 +57,7 @@ interface PiSessionCheckpointRef {
   relSessionFile: string;
   leafId: string | null;
   blobHash: string;
+  isSharedSession?: boolean;
 }
 
 interface CheckpointManifest {
@@ -605,16 +611,8 @@ export function buildTemplateCampaign(options: InitCampaignOptions): CampaignSna
         createdAt: now,
       },
     ],
-    widgets: [
-      {
-        id: 'widget-scratchpad',
-        title: '自定义互动白板（沙箱示例）',
-        author: '系统模板',
-        description: '运行于隔离 iframe，Agent 或用户可直接修改 widgets/ 下的 HTML 文件热更新。',
-        html: `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" /><title>自定义互动白板</title><style>body{margin:0;padding:14px;background:#0b110f;color:#edf3ef;font-family:-apple-system,sans-serif;font-size:14px;}textarea{width:100%;height:160px;background:#121a17;color:#edf3ef;border:1px solid rgba(218,232,224,.18);border-radius:4px;padding:8px;box-sizing:border-box;}button{margin-top:8px;padding:7px 12px;border:none;border-radius:4px;background:#dfa12b;color:#0c1210;font-weight:600;cursor:pointer;}</style></head><body><div style="font-weight:600;margin-bottom:8px;">自由桌边白板</div><textarea id="t" placeholder="在这里记下任何草稿并发送到桌边..."></textarea><button id="b">经由 Widget Bridge 发往桌边</button><script>document.getElementById('b').onclick=()=>{window.parent.postMessage({source:'tttrpge-widget',widgetId:'widget-scratchpad',action:'scratchpad_note',payload:{text:document.getElementById('t').value}},'*');};</script></body></html>`,
-      },
-    ],
-    activeWidgetId: 'widget-scratchpad',
+    widgets: [],
+    activeWidgetId: '',
     bridgeLogs: [],
     directorStack: [],
     modelConfig: {
@@ -882,19 +880,24 @@ export class ProjectStore {
     }
   }
 
-  private readWidgets(): SandboxWidgetSpec[] {
+  private readWidgets(widgetOrder?: string[]): SandboxWidgetSpec[] {
     const dir = path.join(this.projectDir, 'widgets');
     if (!fs.existsSync(dir)) return [];
     const entries = fs.readdirSync(dir).sort();
     const byId = new Map<string, SandboxWidgetSpec>();
 
     for (const mf of entries.filter((f) => f.endsWith('.meta.json'))) {
-      const meta = readJson<{ id: string; title: string; author: string; description: string }>(
-        path.join(dir, mf)
-      );
+      const meta = readJson<{
+        id: string;
+        title: string;
+        author: string;
+        description: string;
+        templateId?: string;
+      }>(path.join(dir, mf));
       if (!meta || !meta.id) continue;
       const htmlPath = path.join(dir, `${meta.id}.html`);
-      const html = fs.existsSync(htmlPath) ? fs.readFileSync(htmlPath, 'utf8') : '';
+      if (!fs.existsSync(htmlPath)) continue;
+      const html = fs.readFileSync(htmlPath, 'utf8');
       byId.set(meta.id, { ...meta, html });
     }
 
@@ -906,7 +909,19 @@ export class ProjectStore {
       byId.set(id, { ...inferred, html });
     }
 
-    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const list = [...byId.values()];
+    if (widgetOrder?.length) {
+      const order = new Map(widgetOrder.map((id, i) => [id, i]));
+      list.sort((a, b) => {
+        const oa = order.get(a.id) ?? 999;
+        const ob = order.get(b.id) ?? 999;
+        if (oa !== ob) return oa - ob;
+        return a.id.localeCompare(b.id);
+      });
+    } else {
+      list.sort((a, b) => a.id.localeCompare(b.id));
+    }
+    return list;
   }
 
   private writeWidgets(widgets: SandboxWidgetSpec[]): void {
@@ -918,8 +933,25 @@ export class ProjectStore {
         title: w.title,
         author: w.author,
         description: w.description,
+        ...(w.templateId ? { templateId: w.templateId } : {}),
       });
       fs.writeFileSync(path.join(dir, `${w.id}.html`), w.html, 'utf8');
+    }
+  }
+
+  deleteWidgetFiles(widgetId: string): void {
+    const safe = widgetId.replace(/[/\\]/g, '').trim();
+    if (!safe) return;
+    const dir = path.join(this.projectDir, 'widgets');
+    for (const ext of ['.html', '.meta.json']) {
+      const filePath = path.join(dir, `${safe}${ext}`);
+      if (fs.existsSync(filePath)) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -941,6 +973,7 @@ export class ProjectStore {
       diceRuleset?: CampaignSnapshot['diceRuleset'];
       puppetOrder?: string[];
       agentOrder?: string[];
+      widgetOrder?: string[];
     }>(path.join(this.projectDir, 'project.json'));
 
     if (!meta) {
@@ -1002,7 +1035,7 @@ export class ProjectStore {
     );
     const mapBoard = normalizeMapBoard(rawMapBoard, zones, meta.title);
     const assets = readJson<AssetItem[]>(path.join(this.projectDir, 'assets.json')) || [];
-    const widgets = this.readWidgets();
+    const widgets = this.readWidgets(meta.widgetOrder);
 
     const channels = (
       this.db
@@ -1118,7 +1151,10 @@ export class ProjectStore {
       quests,
       assets,
       widgets,
-      activeWidgetId: meta.activeWidgetId || widgets[0]?.id || '',
+      activeWidgetId:
+        meta.activeWidgetId && widgets.some((w) => w.id === meta.activeWidgetId)
+          ? meta.activeWidgetId
+          : widgets[0]?.id || '',
       bridgeLogs,
       directorStack,
       modelConfig: meta.modelConfig,
@@ -1171,6 +1207,7 @@ export class ProjectStore {
       diceRuleset: snapshot.diceRuleset ?? 'graded_8tier',
       puppetOrder: snapshot.puppets.map((p) => p.id),
       agentOrder: snapshot.agents.map((a) => a.id),
+      widgetOrder: snapshot.widgets.map((w) => w.id),
       updatedAt: new Date().toISOString(),
     });
 
@@ -1186,6 +1223,7 @@ export class ProjectStore {
         activityChannelId: _ac,
         activitySteps: _ast,
         activityStartedAt: _asa,
+        telemetry: _telemetry,
         ...profileOnly
       } = agent;
       writeJson(path.join(this.projectDir, 'players', agent.id, 'profile.json'), profileOnly);
@@ -1404,28 +1442,50 @@ export class ProjectStore {
     return files[0]?.full ?? null;
   }
 
-  private capturePiSessionRefs(): PiSessionCheckpointRef[] {
+  private capturePiSessionRefs(snapshot: CampaignSnapshot): PiSessionCheckpointRef[] {
     const refs: PiSessionCheckpointRef[] = [];
 
-    const captureDir = (scope: 'agent' | 'puppet', entityId: string, sessDir: string) => {
+    const captureDir = (
+      scope: 'agent' | 'puppet',
+      entityId: string,
+      sessDir: string,
+      isSharedSession = false
+    ) => {
       const newest = this.findNewestJsonl(sessDir);
       if (!newest) return;
       try {
         const sm = SessionManager.open(newest, sessDir);
         const leafId = sm.getLeafId();
-        const blobHash = this.writeCasBlob(fs.readFileSync(newest));
-        const relSessionFile = path.relative(this.projectDir, newest).split(path.sep).join('/');
-        refs.push({ scope, entityId, relSessionFile, leafId, blobHash });
+        // Shared cross-campaign sessions can be tens of MB and are restored via non-destructive Pi tree branching
+        const blobHash = isSharedSession ? '' : this.writeCasBlob(fs.readFileSync(newest));
+        const relSessionFile = isSharedSession
+          ? newest
+          : path.relative(this.projectDir, newest).split(path.sep).join('/');
+        refs.push({
+          scope,
+          entityId,
+          relSessionFile,
+          leafId,
+          blobHash,
+          ...(isSharedSession ? { isSharedSession: true } : {}),
+        });
       } catch {
         // Fallback if file is unreadable
       }
     };
 
+    const capturedAgentIds = new Set<string>();
+    for (const agent of snapshot.agents) {
+      capturedAgentIds.add(agent.id);
+      const resolved = resolveAgentPiSessionDir(this.projectDir, snapshot, agent);
+      captureDir('agent', agent.id, resolved.sessionDir, resolved.isShared);
+    }
+
     const playersDir = path.join(this.projectDir, 'players');
     if (fs.existsSync(playersDir)) {
       for (const entry of fs.readdirSync(playersDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        captureDir('agent', entry.name, path.join(playersDir, entry.name, '.pi-sessions'));
+        if (!entry.isDirectory() || capturedAgentIds.has(entry.name)) continue;
+        captureDir('agent', entry.name, path.join(playersDir, entry.name, '.pi-sessions'), false);
       }
     }
 
@@ -1433,7 +1493,7 @@ export class ProjectStore {
     if (fs.existsSync(puppetsSessRoot)) {
       for (const entry of fs.readdirSync(puppetsSessRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
-        captureDir('puppet', entry.name, path.join(puppetsSessRoot, entry.name));
+        captureDir('puppet', entry.name, path.join(puppetsSessRoot, entry.name), false);
       }
     }
 
@@ -1444,15 +1504,21 @@ export class ProjectStore {
     ref: PiSessionCheckpointRef | undefined,
     sessDir: string,
     ckptId: string,
-    label: string
+    label: string,
+    isSharedSession = false
   ): void {
+    const shared = isSharedSession || Boolean(ref?.isSharedSession);
     if (!ref) {
+      // Never delete a device-level shared `.pi-sessions` folder when rewinding one campaign
+      if (shared) return;
       // No session existed at checkpoint time -> wipe post-checkpoint .pi-sessions cleanly
       fs.rmSync(sessDir, { recursive: true, force: true });
       return;
     }
 
-    const absTarget = path.join(this.projectDir, ref.relSessionFile);
+    const absTarget = path.isAbsolute(ref.relSessionFile)
+      ? ref.relSessionFile
+      : path.join(this.projectDir, ref.relSessionFile);
     if (fs.existsSync(absTarget)) {
       try {
         const sm = SessionManager.open(absTarget, sessDir);
@@ -1480,6 +1546,9 @@ export class ProjectStore {
       }
     }
 
+    // Never wipe a shared session directory on fallback
+    if (shared || !ref.blobHash) return;
+
     // Fallback: restore exact .jsonl file from CAS blob
     const blob = this.readCasBlob(ref.blobHash);
     fs.rmSync(sessDir, { recursive: true, force: true });
@@ -1493,7 +1562,8 @@ export class ProjectStore {
     manifest: CheckpointManifest,
     ckptId: string,
     label: string,
-    skipAgentIds: Set<string>
+    skipAgentIds: Set<string>,
+    snapshot?: CampaignSnapshot
   ): void {
     const agentRefs = new Map<string, PiSessionCheckpointRef>();
     const puppetRefs = new Map<string, PiSessionCheckpointRef>();
@@ -1502,8 +1572,13 @@ export class ProjectStore {
       else puppetRefs.set(ref.entityId, ref);
     }
 
+    const agentById = new Map<string, PiAgentProfile>();
+    for (const a of snapshot?.agents || []) {
+      agentById.set(a.id, a);
+    }
+
     // Collect all agent IDs (both on disk now and in checkpoint)
-    const allAgentIds = new Set<string>(agentRefs.keys());
+    const allAgentIds = new Set<string>([...agentRefs.keys(), ...agentById.keys()]);
     const playersDir = path.join(this.projectDir, 'players');
     if (fs.existsSync(playersDir)) {
       for (const entry of fs.readdirSync(playersDir, { withFileTypes: true })) {
@@ -1512,8 +1587,20 @@ export class ProjectStore {
     }
     for (const agentId of allAgentIds) {
       if (skipAgentIds.has(agentId)) continue;
-      const sessDir = path.join(this.projectDir, 'players', agentId, '.pi-sessions');
-      this.rewindSinglePiSession(agentRefs.get(agentId), sessDir, ckptId, label);
+      const agent = agentById.get(agentId);
+      const resolved = agent
+        ? resolveAgentPiSessionDir(this.projectDir, snapshot, agent)
+        : {
+            sessionDir: path.join(this.projectDir, 'players', agentId, '.pi-sessions'),
+            isShared: Boolean(agentRefs.get(agentId)?.isSharedSession),
+          };
+      this.rewindSinglePiSession(
+        agentRefs.get(agentId),
+        resolved.sessionDir,
+        ckptId,
+        label,
+        resolved.isShared
+      );
     }
 
     // Collect all puppet IDs
@@ -1526,7 +1613,7 @@ export class ProjectStore {
     }
     for (const puppetId of allPuppetIds) {
       const sessDir = path.join(puppetsSessRoot, puppetId);
-      this.rewindSinglePiSession(puppetRefs.get(puppetId), sessDir, ckptId, label);
+      this.rewindSinglePiSession(puppetRefs.get(puppetId), sessDir, ckptId, label, false);
     }
   }
 
@@ -1539,18 +1626,31 @@ export class ProjectStore {
       .query('SELECT label, manifest_json FROM checkpoints WHERE id = ?')
       .get(ckptId) as { label: string; manifest_json: string | null } | null;
     if (!row) return false;
-    const sessDir = path.join(this.projectDir, 'players', agentId, '.pi-sessions');
+    let sessDir = path.join(this.projectDir, 'players', agentId, '.pi-sessions');
+    let isShared = false;
+    try {
+      const currentCamp = this.load();
+      const agent = currentCamp.agents.find((a) => a.id === agentId);
+      if (agent) {
+        const resolved = resolveAgentPiSessionDir(this.projectDir, currentCamp, agent);
+        sessDir = resolved.sessionDir;
+        isShared = resolved.isShared;
+      }
+    } catch {
+      // keep local fallback
+    }
     if (row.manifest_json) {
       try {
         const manifest = JSON.parse(row.manifest_json) as CheckpointManifest;
         const ref = manifest.piSessions.find((r) => r.scope === 'agent' && r.entityId === agentId);
-        this.rewindSinglePiSession(ref, sessDir, ckptId, row.label);
+        this.rewindSinglePiSession(ref, sessDir, ckptId, row.label, isShared);
         return true;
       } catch {
         return false;
       }
     }
     // Legacy checkpoint folder fallback
+    if (isShared) return true;
     const ckptRoot = path.join(this.projectDir, '.checkpoints', ckptId);
     if (!fs.existsSync(ckptRoot)) return false;
     fs.rmSync(sessDir, { recursive: true, force: true });
@@ -1580,7 +1680,7 @@ export class ProjectStore {
       }
     }
 
-    const piSessions = this.capturePiSessionRefs();
+    const piSessions = this.capturePiSessionRefs(snapshot);
     const manifest: CheckpointManifest = {
       version: 2,
       files,
@@ -1693,12 +1793,21 @@ export class ProjectStore {
     maxAutonomousTurns?: number;
     humanControlMode?: CampaignSnapshot['humanControlMode'];
     diceRuleset?: CampaignSnapshot['diceRuleset'];
-    agents: Map<string, Pick<PiAgentProfile, 'llmConfig' | 'model' | 'mcpServers' | 'codemodeEnabled'>>;
+    agents: Map<
+      string,
+      Pick<
+        PiAgentProfile,
+        'llmConfig' | 'model' | 'mcpServers' | 'codemodeEnabled' | 'bashEnabled' | 'sharedRef'
+      >
+    >;
     puppets: Map<string, Pick<PuppetCard, 'llmConfig' | 'modelLabel'>>;
   } {
     const agents = new Map<
       string,
-      Pick<PiAgentProfile, 'llmConfig' | 'model' | 'mcpServers' | 'codemodeEnabled'>
+      Pick<
+        PiAgentProfile,
+        'llmConfig' | 'model' | 'mcpServers' | 'codemodeEnabled' | 'bashEnabled' | 'sharedRef'
+      >
     >();
     const puppets = new Map<string, Pick<PuppetCard, 'llmConfig' | 'modelLabel'>>();
     try {
@@ -1709,6 +1818,8 @@ export class ProjectStore {
           model: ag.model,
           mcpServers: ag.mcpServers ? structuredClone(ag.mcpServers) : undefined,
           codemodeEnabled: ag.codemodeEnabled,
+          bashEnabled: ag.bashEnabled,
+          sharedRef: ag.sharedRef ? structuredClone(ag.sharedRef) : undefined,
         });
       }
       for (const p of current.puppets) {
@@ -1753,6 +1864,8 @@ export class ProjectStore {
         ag.model = saved.model;
         if (saved.mcpServers) ag.mcpServers = structuredClone(saved.mcpServers);
         if (typeof saved.codemodeEnabled === 'boolean') ag.codemodeEnabled = saved.codemodeEnabled;
+        if (typeof saved.bashEnabled === 'boolean') ag.bashEnabled = saved.bashEnabled;
+        if (saved.sharedRef) ag.sharedRef = structuredClone(saved.sharedRef);
       }
     }
     for (const pup of target.puppets) {
@@ -1850,7 +1963,8 @@ export class ProjectStore {
           manifest,
           ckptId,
           row.label,
-          new Set(options?.skipAgentSessionIds || [])
+          new Set(options?.skipAgentSessionIds || []),
+          snap
         );
       } else {
         // Legacy checkpoint fallback
@@ -1936,13 +2050,110 @@ export class ProjectStore {
     return fresh;
   }
 
+  /**
+   * Scans `assets/uploads/` and automatically registers any unregistered image file
+   * (e.g. generated by an Agent or external MCP image tool) into `camp.assets` (`assets.json`).
+   * Returns the newly registered `AssetItem[]`.
+   */
+  syncUploadedImagesToAssets(
+    camp: CampaignSnapshot,
+    options?: {
+      onlyFilenames?: string[];
+      sourceLabel?: string;
+      extraTags?: string[];
+      category?: AssetItem['category'];
+    }
+  ): AssetItem[] {
+    const uploadsDir = this.getUploadsDir();
+    if (!fs.existsSync(uploadsDir)) return [];
+    const allowedExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']);
+    const existingUrls = new Set(camp.assets.map((a) => a.url));
+    const candidates = options?.onlyFilenames?.length
+      ? options.onlyFilenames
+      : fs.readdirSync(uploadsDir);
+    const added: AssetItem[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const name of candidates) {
+      if (!name || name.startsWith('.') || name.includes('/') || name.includes('\\')) continue;
+      const ext = path.extname(name).toLowerCase();
+      if (!allowedExts.has(ext)) continue;
+      const abs = path.join(uploadsDir, name);
+      if (!fs.existsSync(abs)) continue;
+      try {
+        if (!fs.statSync(abs).isFile()) continue;
+      } catch {
+        continue;
+      }
+      const url = `/assets/uploads/${name}`;
+      if (existingUrls.has(url)) continue;
+      existingUrls.add(url);
+
+      const lower = name.toLowerCase();
+      const inferredCategory: AssetItem['category'] =
+        options?.category ||
+        (lower.includes('avatar')
+          ? 'puppet_avatar'
+          : lower.includes('turnaround') || lower.includes('三视图')
+            ? 'turnaround'
+            : lower.includes('outfit') || lower.includes('立绘')
+              ? 'outfit'
+              : lower.includes('clue') || lower.includes('handout') || lower.includes('quest')
+                ? 'quest_art'
+                : 'scene_bg');
+
+      const stem = path.basename(name, ext).replace(/[_-]+/g, ' ').trim() || name;
+      const tags = Array.from(
+        new Set(['自动收录', ...(options?.extraTags || [])].filter((t) => t.trim().length > 0))
+      );
+      const item: AssetItem = {
+        id: `asset-auto-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: stem.slice(0, 64),
+        category: inferredCategory,
+        url,
+        tags,
+        description: options?.sourceLabel
+          ? `由 ${options.sourceLabel} 生成并自动收录至素材库（${name}）`
+          : `在 assets/uploads/ 中检测到并自动收录的图像素材（${name}）`,
+        createdAt: nowIso,
+      };
+      camp.assets.unshift(item);
+      added.push(item);
+    }
+
+    return added;
+  }
+
   getStorageSummary() {
+    let loadedModelConfig: ModelRoutingConfig | undefined;
+    try {
+      const meta = readJson<{ modelConfig?: ModelRoutingConfig }>(
+        path.join(this.projectDir, 'project.json')
+      );
+      loadedModelConfig = meta?.modelConfig;
+    } catch {
+      loadedModelConfig = undefined;
+    }
+    const wikiLoc = resolveLlmWikiDir(
+      this.projectDir,
+      loadedModelConfig ? { modelConfig: loadedModelConfig } : null
+    );
+    const sharedDir = resolveSharedAgentsVaultDir(
+      loadedModelConfig ? { modelConfig: loadedModelConfig } : null,
+      undefined,
+      this.projectDir
+    );
     return {
       campaignDir: this.projectDir,
       sqlitePath: path.join(this.projectDir, 'runtime.sqlite'),
+      assetsUploadsDir: this.getUploadsDir(),
+      llmwikiDir: wikiLoc.wikiDir,
+      sharedAgentsDir: sharedDir,
       fileMappedDirs: [
         'project.json',
         '.context/{SYSTEM,KP_SYSTEM,RULES,STAGE_SYSTEM}.md',
+        'llmwiki/{INDEX,LOG}.md + llmwiki/**/*.md',
+        'assets/uploads/* + assets.json',
         '.checkpoints/blobs/* (CAS versioned manifests)',
         'puppets/*.json + puppets/<id>/PUPPET.md',
         'players/<id>/profile.json + players/<id>/AGENTS.md',
@@ -1952,7 +2163,6 @@ export class ProjectStore {
         'handouts/rules.json',
         'map/zones.json + map/board.json',
         'widgets/*.html + *.meta.json',
-        'assets.json',
       ],
       sqliteTables: [
         'channels',

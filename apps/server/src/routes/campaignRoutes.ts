@@ -226,7 +226,10 @@ export async function handleCampaignRoutes(
     }
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
-    return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+    return jsonResponse({
+      campaign: projectCampaignForRole(camp, viewerRole),
+      storage: store.getStorageSummary(),
+    });
   }
 
   // ---- Project Settings (maxAutonomousTurns, humanControlMode, diceRuleset etc.) ----
@@ -266,7 +269,10 @@ export async function handleCampaignRoutes(
     }
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
-    return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
+    return jsonResponse({
+      campaign: projectCampaignForRole(camp, viewerRole),
+      storage: store.getStorageSummary(),
+    });
   }
 
   // ---- Checkpoints ----

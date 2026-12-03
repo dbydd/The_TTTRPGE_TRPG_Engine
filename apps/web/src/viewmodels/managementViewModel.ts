@@ -1,5 +1,5 @@
 import type { ObservableStore } from '../mvvm/observableStore';
-import type { AppModelState } from '../models/appStore';
+import { applyServerPayload, type AppModelState } from '../models/appStore';
 import type { CampaignRepository, PiStatusPayload } from '../models/campaignRepository';
 import {
   createProviderId,
@@ -20,6 +20,8 @@ import type {
   ModelRoutingConfig,
   PuppetControlMode,
   PuppetLLMConfig,
+  SharedAgentRef,
+  SharedAgentSummary,
 } from '../types/trpg';
 
 export interface ManagementViewModel {
@@ -45,6 +47,8 @@ export interface ManagementViewModel {
       allowSelfEdit?: boolean;
       plugins?: string[];
       codemodeEnabled?: boolean | null;
+      bashEnabled?: boolean | null;
+      sharedRef?: SharedAgentRef | null;
       mcpServers?: Record<string, McpServerConfigItem>;
     }
   ) => Promise<void>;
@@ -134,6 +138,27 @@ export interface ManagementViewModel {
     path: string,
     content: string
   ) => Promise<{ savedPath: string; scope: string; contextFiles: AgentContextFileItem[] }>;
+  exportAgentBundle: (agentId: string, sharedId?: string) => Promise<{ bundle: Record<string, unknown> }>;
+  importAgentBundle: (payload: {
+    bundle: Record<string, unknown>;
+    boundPuppetId?: string;
+    createPuppet?: boolean;
+  }) => Promise<void>;
+  publishAgentToSharedVault: (
+    agentId: string,
+    payload?: { sharedId?: string; vaultDir?: string; linkAsSharedRef?: boolean }
+  ) => Promise<{ sharedId: string; vaultDir: string; agentDir: string; summary: SharedAgentSummary }>;
+  updateAgentSharedRef: (agentId: string, sharedRef: SharedAgentRef | null) => Promise<void>;
+  listSharedAgents: (vaultDir?: string) => Promise<{ vaultDir: string; agents: SharedAgentSummary[] }>;
+  mountSharedAgent: (
+    sharedId: string,
+    payload?: {
+      mode?: 'reference' | 'copy';
+      vaultDir?: string;
+      boundPuppetId?: string;
+      createPuppet?: boolean;
+    }
+  ) => Promise<void>;
 }
 
 export function createManagementViewModel(
@@ -143,7 +168,12 @@ export function createManagementViewModel(
 ): ManagementViewModel {
   const updateSettings: ManagementViewModel['updateSettings'] = async (patch) => {
     const res = await repo.updateSettings(patch);
-    store.setState({ campaign: res.campaign });
+    const maybeStorage = (res as { storage?: AppModelState['storage'] }).storage;
+    store.setState((prev) => ({
+      ...prev,
+      campaign: res.campaign,
+      ...(maybeStorage ? { storage: maybeStorage } : {}),
+    }));
     if (
       patch.providers !== undefined ||
       patch.agentBaseUrl !== undefined ||
@@ -223,7 +253,8 @@ export function createManagementViewModel(
 
   const restoreCheckpoint: ManagementViewModel['restoreCheckpoint'] = async (ckptId) => {
     const res = await repo.restoreCheckpoint(ckptId);
-    store.setState({ campaign: res.campaign, settingsOpen: false });
+    applyServerPayload(store, res, { resetRoundBaseline: true });
+    store.setState({ settingsOpen: false });
   };
 
   const updateAgentConfig: ManagementViewModel['updateAgentConfig'] = async (
@@ -356,6 +387,44 @@ export function createManagementViewModel(
     content
   ) => repo.savePuppetContextFile(puppetId, path, content);
 
+  const exportAgentBundle: ManagementViewModel['exportAgentBundle'] = (agentId, sharedId) =>
+    repo.exportAgentBundle(agentId, sharedId);
+
+  const importAgentBundle: ManagementViewModel['importAgentBundle'] = async (payload) => {
+    const res = await repo.importAgentBundle(payload);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const publishAgentToSharedVault: ManagementViewModel['publishAgentToSharedVault'] = async (
+    agentId,
+    payload
+  ) => {
+    const res = await repo.publishAgentToSharedVault(agentId, payload);
+    store.setState({ campaign: res.campaign });
+    return {
+      sharedId: res.sharedId,
+      vaultDir: res.vaultDir,
+      agentDir: res.agentDir,
+      summary: res.summary,
+    };
+  };
+
+  const updateAgentSharedRef: ManagementViewModel['updateAgentSharedRef'] = async (
+    agentId,
+    sharedRef
+  ) => {
+    const res = await repo.updateAgentSharedRef(agentId, sharedRef);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const listSharedAgents: ManagementViewModel['listSharedAgents'] = (vaultDir) =>
+    repo.listSharedAgents(vaultDir);
+
+  const mountSharedAgent: ManagementViewModel['mountSharedAgent'] = async (sharedId, payload) => {
+    const res = await repo.mountSharedAgent(sharedId, payload);
+    store.setState({ campaign: res.campaign });
+  };
+
   return {
     updateSettings,
     upsertProjectProvider,
@@ -382,5 +451,11 @@ export function createManagementViewModel(
     getPiStatus,
     getPuppetContextFiles,
     savePuppetContextFile,
+    exportAgentBundle,
+    importAgentBundle,
+    publishAgentToSharedVault,
+    updateAgentSharedRef,
+    listSharedAgents,
+    mountSharedAgent,
   };
 }

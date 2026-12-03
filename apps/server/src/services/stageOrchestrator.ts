@@ -30,6 +30,14 @@ export interface TriggerStagePuppetReactionsParams {
   primaryActorName?: string;
   excludePuppetIds?: string[];
   maxPuppets?: number;
+  /** Explicit multi-beat budget (can exceed puppet count when `allowReentry` is true). */
+  maxBeats?: number;
+  /** Allow characters to speak multiple times across beats for back-and-forth dramatic interplay. */
+  allowReentry?: boolean;
+  /** Whether System One may end the scene early before `maxBeats` is exhausted (default `!allowReentry`). */
+  respectEarlyEnd?: boolean;
+  /** Last speaker ID before this run started (prevents immediate back-to-back monologue without permanent lockout). */
+  initialLastSpeakerId?: string;
   channelId?: string;
   respectManualMode?: boolean;
   requireFirstActor?: boolean;
@@ -152,7 +160,6 @@ export class StageOrchestrator {
         userPrompt,
         temperature: kpAgent?.llmConfig.temperature ?? 0.8,
         knobs: kpAgent?.llmConfig,
-        defaultMaxTokens: 4096,
         timeoutMs: 90000,
       });
       if (result.ok && result.text) {
@@ -171,6 +178,10 @@ export class StageOrchestrator {
       primaryActorName,
       excludePuppetIds = [],
       maxPuppets,
+      maxBeats,
+      allowReentry = false,
+      respectEarlyEnd,
+      initialLastSpeakerId,
       channelId,
       respectManualMode = true,
       requireFirstActor = true,
@@ -179,26 +190,37 @@ export class StageOrchestrator {
     const humanPuppet = getHumanBoundPuppet(camp);
     const reactedNames: string[] = [];
     const alreadyActedIds: string[] = [];
+    const speakCounts: Record<string, number> = {};
+    let lastSpeakerId = initialLastSpeakerId;
 
     this.stageCascadeStopSet.delete(camp.id);
 
-    // Respect human `亲演` (manual) mode: do not hijack human's puppet during automatic reactions.
-    // In `导演` (director) and `托演` (auto) modes, the human's puppet naturally joins the sequential cast!
+    // Respect human `亲演` (manual) mode: do not hijack human's puppet during automatic reactions,
+    // unless excluding it would leave zero eligible puppets on stage.
     const effectiveExclude = new Set(excludePuppetIds);
     if (respectManualMode && camp.humanControlMode === 'manual' && humanPuppet) {
-      effectiveExclude.add(humanPuppet.id);
+      const others = camp.puppets.filter(
+        (p) => p.id !== humanPuppet.id && !effectiveExclude.has(p.id)
+      );
+      if (others.length > 0) {
+        effectiveExclude.add(humanPuppet.id);
+      }
     }
 
-    const cap = Math.max(
-      1,
-      Math.min(maxPuppets ?? Math.min(4, camp.puppets.length), camp.puppets.length)
-    );
+    const requestedBeats = maxBeats ?? maxPuppets;
+    const cap = allowReentry
+      ? Math.max(1, Math.min(20, Math.round(requestedBeats ?? 4)))
+      : Math.max(
+          1,
+          Math.min(requestedBeats ?? Math.min(4, camp.puppets.length), camp.puppets.length)
+        );
+    const effectiveRespectEarlyEnd = respectEarlyEnd ?? !allowReentry;
     const originBeat = narrationSummary;
     let currentLatestBeat = narrationSummary;
     const stageFrame = this.campaignDirector?.pushStageBeat(camp.id, {
       channelId: channelId || 'main',
       maxSteps: cap,
-      detail: `逐拍顺演（最多 ${cap} 拍）`,
+      detail: allowReentry ? `自由多轮顺演（${cap} 拍）` : `逐拍顺演（最多 ${cap} 拍）`,
     });
 
     try {
@@ -210,7 +232,7 @@ export class StageOrchestrator {
           break;
         }
 
-        // System One Sequential Stage Director picks the next un-acted puppet beat-by-beat & decides when the beat ends!
+        // System One Sequential Stage Director picks the next puppet beat-by-beat (supporting multi-round interplay!)
         const decision = await decideNextStagePuppet({
           campaign: camp,
           originBeat,
@@ -220,6 +242,10 @@ export class StageOrchestrator {
           primaryActorName,
           stepIndex: step,
           requireFirstActor,
+          allowReentry,
+          lastSpeakerId,
+          speakCounts,
+          respectEarlyEnd: effectiveRespectEarlyEnd,
         });
 
         if (decision.endSceneBeat || !decision.nextPuppet) {
@@ -241,7 +267,7 @@ export class StageOrchestrator {
             camp,
             ownerAgent.id,
             'acting',
-            `驱动「${puppet.name}」在舞台顺序接戏（第 ${step + 1} 拍）...`,
+            `驱动「${puppet.name}」在舞台顺演对戏（第 ${step + 1}/${cap} 拍）...`,
             [
               {
                 label: `${decision.reason}（${decision.engineUsed}）`,
@@ -254,10 +280,13 @@ export class StageOrchestrator {
         }
 
         const prevSpeakerName = reactedNames[reactedNames.length - 1];
+        const hasSpokenBefore = (speakCounts[puppet.id] ?? 0) > 0;
         const cueDirection =
           step === 0
-            ? `承接刚刚发生的舞台公告与事件：「${originBeat.slice(0, 280)}」。请以「${puppet.name}」的身份自然做出戏内动作与台词回应，严守信息边界。`
-            : `承接本幕舞台公告与刚刚「${prevSpeakerName}」的演出，轮到「${puppet.name}」按顺序自然接戏做出反应、互动或推进细节，避免重复前人已说的内容，严守信息边界。`;
+            ? `承接刚刚发生的舞台画面与事件：「${originBeat.slice(0, 280)}」。请以「${puppet.name}」的身份自然做出戏内动作与台词回应，严守信息边界。`
+            : hasSpokenBefore
+              ? `承接刚刚「${prevSpeakerName}」的回应与当前舞台互动，轮到「${puppet.name}」继续接话、推进动作或追问新细节，推动对话往前发展而非重复自己先前说过的内容，严守信息边界。`
+              : `承接本幕舞台进展与刚刚「${prevSpeakerName}」的演出，轮到「${puppet.name}」按顺序自然接戏做出反应、互动或推进细节，避免重复前人已说的内容，严守信息边界。`;
 
         const perf = await this.piPuppetHub.performPuppetTurn({
           projectId: camp.id,
@@ -301,6 +330,8 @@ export class StageOrchestrator {
         };
 
         alreadyActedIds.push(puppet.id);
+        speakCounts[puppet.id] = (speakCounts[puppet.id] ?? 0) + 1;
+        lastSpeakerId = puppet.id;
         reactedNames.push(puppet.name);
         currentLatestBeat = `${puppet.name}：${perf.swipes[0]}`;
 

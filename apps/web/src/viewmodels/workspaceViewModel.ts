@@ -80,6 +80,18 @@ export function createWorkspaceViewModel(
         store.setState({ loadError: String(err) });
       });
 
+    if (typeof repo.getWidgetTemplates === 'function') {
+      void repo
+        .getWidgetTemplates()
+        .then((res) => {
+          if (!active || initGeneration !== myGen) return;
+          store.setState({ widgetTemplates: res.templates || [] });
+        })
+        .catch(() => {
+          // ignore if offline or mocked
+        });
+    }
+
     const unsub = repo.connectRealtime(
       (event) => {
         if (!active || initGeneration !== myGen) return;
@@ -91,6 +103,10 @@ export function createWorkspaceViewModel(
       (tracePayload) => {
         if (!active || initGeneration !== myGen) return;
         applyAgentLiveTraceEvent(store, tracePayload);
+      },
+      (widgetEvent) => {
+        if (!active || initGeneration !== myGen) return;
+        store.setState({ lastWidgetDispatchEvent: widgetEvent });
       }
     );
     unsubscribeRealtime = unsub;
@@ -109,7 +125,7 @@ export function createWorkspaceViewModel(
 
   const resetCampaign = async (): Promise<void> => {
     const res = await repo.resetCampaign();
-    applyServerPayload(store, res);
+    applyServerPayload(store, res, { resetRoundBaseline: true });
     store.setState({ settingsOpen: false });
   };
 
@@ -122,7 +138,7 @@ export function createWorkspaceViewModel(
       .then((res) => {
         if (reqGen !== roleRequestGeneration) return;
         if (store.getState().userRole !== role) return;
-        applyServerPayload(store, res);
+        applyServerPayload(store, res, { resetRoundBaseline: true });
       })
       .catch(() => {
         // realtime sync will reconcile once online
