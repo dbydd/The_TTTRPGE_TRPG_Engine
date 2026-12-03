@@ -981,6 +981,157 @@
   display: none;
 }
 
+/* Touch targets: 竖屏或粗指针下，常用控件命中区不小于 40px（原来掷骰等只有 ~24px）。 */
+.app-shell[data-layout='portrait'] .composer .btn-text,
+.app-shell[data-layout='portrait'] .composer .btn-quiet,
+.app-shell[data-layout='portrait'] .composer .btn-primary,
+.app-shell[data-layout='portrait'] .msg-retry-mini,
+.app-shell[data-layout='portrait'] .retry-action-bar button,
+.app-shell[data-layout='portrait'] .canvas-tab {
+  min-height: 40px;
+  padding-inline: 12px;
+  touch-action: manipulation;
+}
+
+.app-shell[data-layout='portrait'] .composer-input-wrap .btn-primary {
+  min-height: 44px;
+}
+
+.app-shell[data-layout='portrait'] .composer-row {
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+/* 工具按钮单行横滑，避免折成多行或把「自由开麦」挤到第二行。 */
+.app-shell[data-layout='portrait'] .composer-row > div:first-child {
+  flex-wrap: nowrap !important;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, #000 88%, transparent);
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.app-shell[data-layout='portrait'] .composer-row > div:first-child::-webkit-scrollbar {
+  display: none;
+}
+
+.app-shell[data-layout='portrait'] .composer-row .btn-text,
+.app-shell[data-layout='portrait'] .composer-row .free-chat-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.app-shell[data-layout='portrait'] .composer-textarea {
+  font-size: 16px; /* iOS 低于 16px 会在聚焦时自动放大页面 */
+}
+
+/* 骰娘快捷面板 */
+.dice-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.dice-bar-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.dice-bar-input,
+.dice-bar-select,
+.dice-bar-reason {
+  min-height: 34px;
+  padding-block: 5px;
+}
+
+.dice-bar-input,
+.dice-bar-select {
+  flex: none;
+}
+
+.dice-bar-select {
+  padding-inline: 8px;
+}
+
+.dice-bar-reason {
+  min-width: 150px;
+  flex: 1 1 150px;
+}
+
+.dice-bar-secret {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.dice-bar-secret input[type='checkbox'] {
+  accent-color: var(--accent);
+}
+
+.app-shell[data-layout='portrait'] .dice-bar {
+  max-height: 40dvh;
+  overflow-y: auto;
+}
+
+.app-shell[data-layout='portrait'] .dice-bar-input,
+.app-shell[data-layout='portrait'] .dice-bar-select,
+.app-shell[data-layout='portrait'] .dice-bar-reason {
+  min-height: 40px;
+  font-size: 15px;
+}
+
+.app-shell[data-layout='portrait'] .dice-bar-select {
+  width: auto !important;
+  min-width: 108px;
+  padding-inline: 10px 24px;
+}
+
+.app-shell[data-layout='portrait'] .dice-bar-reason {
+  min-width: 170px;
+}
+
+.app-shell[data-layout='portrait'] .dice-bar-secret {
+  min-height: 40px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  touch-action: manipulation;
+}
+
+.app-shell[data-layout='portrait'] .dice-bar-secret input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+}
+
+.app-shell[data-layout='portrait'] .dice-bar .segmented button,
+.app-shell[data-layout='portrait'] .dice-bar .dice-actor-chip {
+  min-height: 36px;
+  padding-inline: 10px;
+  touch-action: manipulation;
+}
+
+@media (pointer: coarse) {
+  .composer .btn-text,
+  .composer .btn-primary,
+  .msg-retry-mini,
+  .dice-bar-input,
+  .dice-bar-select,
+  .dice-bar-reason,
+  .dice-bar-secret {
+    min-height: 40px;
+  }
+}
+
 /* Liquid tab dock */
 .app-shell[data-layout='portrait'] .mobile-bottom-nav {
   display: grid;

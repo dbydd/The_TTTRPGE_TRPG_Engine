@@ -1425,17 +1425,9 @@ export const TablePane: React.FC = () => {
           )}
 
         {diceBarOpen && currentChannel && (
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-              paddingBottom: 8,
-              borderBottom: '1px solid var(--border-subtle)',
-            }}
-          >
+          <div className="dice-bar">
             {userRole === 'human_kp' && (
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <div className="dice-bar-row">
                 <div className="segmented" role="group" aria-label="KP 骰娘动作模式">
                   <button
                     type="button"
@@ -1476,17 +1468,10 @@ export const TablePane: React.FC = () => {
               </div>
             )}
 
-            <div
-              style={{
-                display: 'flex',
-                gap: 6,
-                flexWrap: 'wrap',
-                alignItems: 'center',
-              }}
-            >
+            <div className="dice-bar-row">
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 92, flex: 'none' }}
+                className="composer-textarea dice-bar-input"
+                style={{ width: 92 }}
                 value={diceExpr}
                 onChange={(e) => setDiceExpr(e.target.value)}
                 placeholder="1d100"
@@ -1494,8 +1479,8 @@ export const TablePane: React.FC = () => {
                 title="支持 1d100 / 1d100b1 / 1d100p1 / 1d20 / 2d20kh1 等"
               />
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 92, flex: 'none' }}
+                className="composer-textarea dice-bar-input"
+                style={{ width: 92 }}
                 value={diceSkill}
                 onChange={(e) => {
                   const nextSkill = e.target.value;
@@ -1509,8 +1494,8 @@ export const TablePane: React.FC = () => {
                 aria-label="技能名称"
               />
               <select
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 88, flex: 'none', padding: '0 6px' }}
+                className="composer-textarea dice-bar-select"
+                style={{ width: 102 }}
                 value={diceDirection}
                 onChange={(e) =>
                   setDiceDirection(e.target.value as 'auto' | 'lte' | 'gte' | 'raw')
@@ -1526,8 +1511,8 @@ export const TablePane: React.FC = () => {
               {diceDirection !== 'raw' && (
                 <>
                   <input
-                    className="composer-textarea"
-                    style={{ minHeight: 32, width: 64, flex: 'none' }}
+                    className="composer-textarea dice-bar-input"
+                    style={{ width: 68 }}
                     type="number"
                     value={diceTarget}
                     onChange={(e) => setDiceTarget(Number(e.target.value))}
@@ -1535,8 +1520,8 @@ export const TablePane: React.FC = () => {
                     title="检定阈值 / DC（设为 0 则为纯点数；多选角色时若卡面已有该技能则优先自动读取）"
                   />
                   <select
-                    className="composer-textarea"
-                    style={{ minHeight: 32, width: 86, flex: 'none', padding: '0 6px' }}
+                    className="composer-textarea dice-bar-select"
+                    style={{ width: 102 }}
                     value={diceDifficulty}
                     onChange={(e) => setDiceDifficulty(e.target.value as DiceDifficulty)}
                     aria-label="检定难度要求"
@@ -1549,8 +1534,8 @@ export const TablePane: React.FC = () => {
                 </>
               )}
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, width: 64, flex: 'none' }}
+                className="composer-textarea dice-bar-input"
+                style={{ width: 68 }}
                 type="number"
                 value={diceModVal}
                 onChange={(e) => setDiceModVal(Number(e.target.value))}
@@ -1560,8 +1545,8 @@ export const TablePane: React.FC = () => {
               />
               {diceModVal !== 0 && (
                 <input
-                  className="composer-textarea"
-                  style={{ minHeight: 32, width: 92, flex: 'none' }}
+                  className="composer-textarea dice-bar-input"
+                  style={{ width: 92 }}
                   value={diceModLabel}
                   onChange={(e) => setDiceModLabel(e.target.value)}
                   placeholder="修正来源"
@@ -1569,22 +1554,13 @@ export const TablePane: React.FC = () => {
                 />
               )}
               <input
-                className="composer-textarea"
-                style={{ minHeight: 32, minWidth: 110, flex: 1 }}
+                className="composer-textarea dice-bar-reason"
                 value={diceReason}
                 onChange={(e) => setDiceReason(e.target.value)}
                 placeholder="检定事由（选填）"
                 aria-label="检定事由"
               />
-              <label
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  fontSize: 'var(--text-sm)',
-                  color: 'var(--text-muted)',
-                }}
-              >
+              <label className="dice-bar-secret">
                 <input
                   type="checkbox"
                   checked={diceSecret}
