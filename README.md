@@ -10,13 +10,26 @@
 
 <table>
   <tr>
-    <td width="33%"><img src="docs/screenshots/mobile-stage.png" alt="竖屏 · 剧场"></td>
-    <td width="33%"><img src="docs/screenshots/mobile-table.png" alt="竖屏 · 桌边"></td>
-    <td width="33%"><img src="docs/screenshots/mobile-sheet.png" alt="竖屏 · 操作面板"></td>
+    <td width="50%"><img src="docs/screenshots/desktop-kp-view.png" alt="人类 KP 视角"></td>
+    <td width="50%"><img src="docs/screenshots/desktop-appearance.png" alt="外观与动效面板"></td>
+  </tr>
+  <tr>
+    <td align="center">人类 KP 视角（并行检定 / 舞台微操）</td>
+    <td align="center">液态玻璃外观与动效调节</td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td width="25%"><img src="docs/screenshots/mobile-stage.png" alt="竖屏 · 剧场"></td>
+    <td width="25%"><img src="docs/screenshots/mobile-table.png" alt="竖屏 · 桌边"></td>
+    <td width="25%"><img src="docs/screenshots/mobile-canvas.png" alt="竖屏 · 画布"></td>
+    <td width="25%"><img src="docs/screenshots/mobile-sheet.png" alt="竖屏 · 操作面板"></td>
   </tr>
   <tr>
     <td align="center">竖屏 · 剧场</td>
     <td align="center">竖屏 · 桌边</td>
+    <td align="center">竖屏 · 画布</td>
     <td align="center">竖屏 · 视角与操作</td>
   </tr>
 </table>
