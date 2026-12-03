@@ -276,65 +276,82 @@ export async function handleTableRoutes(
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
 
-    if (
+    const hasAutoAct = Boolean(
       body.autoActStage &&
-      body.asRole === 'human_pl' &&
-      channelObj.kind === 'main' &&
-      displayText
-    ) {
-      // System One Auto-Act Intent Router: prevents pure OOC banter from leaking onto Stage!
-      const intentRes = await decideTableAutoActIntent({
-        campaign: camp,
-        userText: displayText,
-      });
-      if (intentRes.intent === 'in_character_action') {
-        const myPuppet = getHumanBoundPuppet(camp);
-        if (myPuppet) {
-          const perf = await ctx.piPuppetHub.performPuppetTurn({
-            projectId: camp.id,
-            puppet: myPuppet,
-            direction: `自动托演提炼自桌边发言：${displayText}`,
-            camp,
-          });
-          const autoEntry: StageEntry = {
-            id: `stage-auto-${Date.now()}`,
-            speakerId: myPuppet.id,
-            speakerName: myPuppet.name,
-            speakerKind: 'pc',
-            speakerAvatarUrl: myPuppet.avatarUrl,
-            outfitName: perf.outfitName,
-            ownerNote: `自动托演同步（${intentRes.engineUsed}）`,
-            timestamp: ts,
-            location: camp.currentLocation,
-            modelUsed: perf.modelUsed,
-            triggeredLoreIds: perf.triggeredLoreIds,
-            ephemeralDirection: `自动提炼自桌边：${displayText}`,
-            activeSwipe: 0,
-            swipes: perf.swipes,
-          };
-          await ctx.stage.publishStageEntry({
-            camp,
-            entry: autoEntry,
-            excludePuppetId: myPuppet.id,
-          });
+        body.asRole === 'human_pl' &&
+        channelObj.kind === 'main' &&
+        displayText
+    );
+
+    const runMessageFollowups = async (): Promise<void> => {
+      const liveCamp = store.load();
+      const liveChannel =
+        liveCamp.channels.find((c) => c.id === channelObj.id) || liveCamp.channels[0];
+
+      if (hasAutoAct) {
+        // System One Auto-Act Intent Router: prevents pure OOC banter from leaking onto Stage!
+        const intentRes = await decideTableAutoActIntent({
+          campaign: liveCamp,
+          userText: displayText,
+        });
+        if (intentRes.intent === 'in_character_action') {
+          const myPuppet = getHumanBoundPuppet(liveCamp);
+          if (myPuppet) {
+            const perf = await ctx.piPuppetHub.performPuppetTurn({
+              projectId: liveCamp.id,
+              puppet: myPuppet,
+              direction: `自动托演提炼自桌边发言：${displayText}`,
+              camp: liveCamp,
+            });
+            const autoEntry: StageEntry = {
+              id: `stage-auto-${Date.now()}`,
+              speakerId: myPuppet.id,
+              speakerName: myPuppet.name,
+              speakerKind: 'pc',
+              speakerAvatarUrl: myPuppet.avatarUrl,
+              outfitName: perf.outfitName,
+              ownerNote: `自动托演同步（${intentRes.engineUsed}）`,
+              timestamp: ts,
+              location: liveCamp.currentLocation,
+              modelUsed: perf.modelUsed,
+              triggeredLoreIds: perf.triggeredLoreIds,
+              ephemeralDirection: `自动提炼自桌边：${displayText}`,
+              activeSwipe: 0,
+              swipes: perf.swipes,
+            };
+            await ctx.stage.publishStageEntry({
+              camp: liveCamp,
+              entry: autoEntry,
+              excludePuppetId: myPuppet.id,
+            });
+          }
         }
       }
+
+      if (!body.aiPaused) {
+        const reactionCamp = store.load();
+        const reactionChannel =
+          reactionCamp.channels.find((c) => c.id === channelObj.id) || reactionCamp.channels[0];
+        await ctx.table.runTableMessageReactions({
+          store,
+          camp: reactionCamp,
+          channelObj: reactionChannel,
+          userMsg,
+          senderId,
+          effectivePromptText,
+        });
+      } else {
+        // Even when AI is paused, still persist user's message silently into peers' Pi .jsonl sessions!
+        await ctx.piHub.injectTableMessageToPeers(liveCamp.id, userMsg, { triggerTurn: false });
+      }
+    };
+
+    if (ctx.turns && (!body.aiPaused || hasAutoAct)) {
+      void ctx.turns.enqueue(camp.id, `桌边回应 (${channelObj.name})`, runMessageFollowups);
+      return jsonResponse({ campaign: projectCampaignForRole(store.load(), viewerRole), queued: true });
     }
 
-    if (!body.aiPaused) {
-      await ctx.table.runTableMessageReactions({
-        store,
-        camp,
-        channelObj,
-        userMsg,
-        senderId,
-        effectivePromptText,
-      });
-    } else {
-      // Even when AI is paused, still persist user's message silently into peers' Pi .jsonl sessions!
-      await ctx.piHub.injectTableMessageToPeers(camp.id, userMsg, { triggerTurn: false });
-    }
-
+    await runMessageFollowups();
     const finalCamp = store.load();
     return jsonResponse({ campaign: projectCampaignForRole(finalCamp, viewerRole) });
   }
@@ -388,16 +405,23 @@ export async function handleTableRoutes(
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
 
-    await ctx.piHub.runAgentTurn({
-      projectId: camp.id,
-      agentId: responder.id,
-      channelId: channelObj.id,
-      customType: 'trpg_retry_wake',
-      content: `[手动重试 · 频道「${channelObj.name}」(channelId=${channelObj.id})]\n请重新处理上一条请求并通过 \`post_table_message\` 回复到频道 \`${channelObj.id}\`：\n${promptText}`,
-      details: { channelId: channelObj.id, retryOf: targetMsg.id },
-      forcePostIfUnposted: true,
-    });
+    const runRetry = () =>
+      ctx.piHub.runAgentTurn({
+        projectId: camp.id,
+        agentId: responder.id,
+        channelId: channelObj.id,
+        customType: 'trpg_retry_wake',
+        content: `[手动重试 · 频道「${channelObj.name}」(channelId=${channelObj.id})]\n请重新处理上一条请求并通过 \`post_table_message\` 回复到频道 \`${channelObj.id}\`：\n${promptText}`,
+        details: { channelId: channelObj.id, retryOf: targetMsg.id },
+        forcePostIfUnposted: true,
+      }).then(() => {});
 
+    if (ctx.turns) {
+      void ctx.turns.enqueue(camp.id, `手动重试 (${responder.name})`, runRetry);
+      return jsonResponse({ campaign: projectCampaignForRole(store.load(), viewerRole), queued: true });
+    }
+
+    await runRetry();
     const finalCamp = store.load();
     return jsonResponse({ campaign: projectCampaignForRole(finalCamp, viewerRole) });
   }
@@ -437,13 +461,28 @@ export async function handleTableRoutes(
       return jsonResponse({ error: '当前频道没有可发言的 AI 成员' }, 400);
     }
 
-    const completedTurns = await ctx.table.runFreeChatLoop({
-      store,
-      camp,
-      channelObj,
-      eligibleAll,
-      maxTurns,
-    });
+    let completedTurns = 0;
+    const runFreeChat = async () => {
+      const liveCamp = store.load();
+      const liveCh =
+        liveCamp.channels.find((c) => c.id === channelObj.id) || liveCamp.channels[0];
+      const liveEligible = liveCamp.agents.filter(
+        (a) => a.kind !== 'human_pl' && liveCh.memberIds.includes(a.id)
+      );
+      completedTurns = await ctx.table.runFreeChatLoop({
+        store,
+        camp: liveCamp,
+        channelObj: liveCh,
+        eligibleAll: liveEligible,
+        maxTurns,
+      });
+    };
+
+    if (ctx.turns) {
+      await ctx.turns.enqueue(camp.id, `自由开麦 (${channelObj.name})`, runFreeChat);
+    } else {
+      await runFreeChat();
+    }
 
     return jsonResponse({
       campaign: projectCampaignForRole(store.load(), viewerRole),
@@ -741,19 +780,28 @@ export async function handleTableRoutes(
       .filter(Boolean)
       .join('\n');
 
-    await ctx.piHub.runAgentTurn({
-      projectId: camp.id,
-      agentId: kpAgent.id,
-      channelId: channelObj.id,
-      customType: 'trpg_batch_adjudicate_wake',
-      content: wakePrompt,
-      details: {
-        channelId: channelObj.id,
-        batchId: body.batchId,
-        adjudicatedMessageIds: recentBatch.map((m) => m.id),
-      },
-      forcePostIfUnposted: true,
-    });
+    const runAdjudicate = () =>
+      ctx.piHub
+        .runAgentTurn({
+          projectId: camp.id,
+          agentId: kpAgent.id,
+          channelId: channelObj.id,
+          customType: 'trpg_batch_adjudicate_wake',
+          content: wakePrompt,
+          details: {
+            channelId: channelObj.id,
+            batchId: body.batchId,
+            adjudicatedMessageIds: recentBatch.map((m) => m.id),
+          },
+          forcePostIfUnposted: true,
+        })
+        .then(() => {});
+
+    if (ctx.turns) {
+      await ctx.turns.enqueue(camp.id, `KP 汇总裁决 (${channelObj.name})`, runAdjudicate);
+    } else {
+      await runAdjudicate();
+    }
 
     return jsonResponse({
       campaign: projectCampaignForRole(store.load(), viewerRole),
