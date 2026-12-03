@@ -107,6 +107,10 @@ export function createWorkspaceViewModel(
       (widgetEvent) => {
         if (!active || initGeneration !== myGen) return;
         store.setState({ lastWidgetDispatchEvent: widgetEvent });
+      },
+      (status) => {
+        if (!active || initGeneration !== myGen) return;
+        store.setState({ realtimeStatus: status });
       }
     );
     unsubscribeRealtime = unsub;

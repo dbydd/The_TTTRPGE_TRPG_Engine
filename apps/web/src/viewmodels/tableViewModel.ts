@@ -353,12 +353,13 @@ export interface TableViewModel {
   selectChannel: (channelId: string) => void;
   createChannel: (payload: CreateChannelInput) => Promise<void>;
   deleteChannel: (channelId: string) => Promise<void>;
+  /** Resolves `true` once the server has the message; `false` means the draft should be restored. */
   sendMessage: (
     text: string,
     channelId: string,
     sticker?: { url: string; name: string },
     images?: TableImageAttachment[]
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   uploadChatImages: (files: File[] | FileList) => Promise<TableImageAttachment[]>;
   retryMessage: (messageId: string) => Promise<void>;
   requestChecks: (payload: RequestChecksInput) => Promise<void>;
@@ -428,14 +429,26 @@ export function createTableViewModel(
     channelId: string,
     sticker?: { url: string; name: string },
     images?: TableImageAttachment[]
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const trimmed = text.trim();
     const attachedImages = images && images.length > 0 ? images : undefined;
-    if (!trimmed && !sticker && !attachedImages) return;
+    if (!trimmed && !sticker && !attachedImages) return false;
 
     const state = store.getState();
     const asRole: 'human_kp' | 'human_pl' =
       state.userRole === 'human_kp' ? 'human_kp' : 'human_pl';
+    // Used after a failure to tell "never reached the server" (restore draft)
+    // apart from "persisted, but the AI round errored" (don't duplicate).
+    const countServerCopies = (): number =>
+      (store.getState().campaign?.tableMessages || []).filter(
+        (m) =>
+          !m.id.startsWith('ooc-opt-') &&
+          m.body === trimmed &&
+          (m.authorKind === 'human_pl' || m.authorKind === 'kp') &&
+          m.channel === channelId
+      ).length;
+    const serverCopiesBefore = countServerCopies();
+    let optimisticId: string | null = null;
 
     // Optimistic UI: show the user's message immediately (0ms latency) before awaiting the AI turn loop.
     // The authoritative WebSocket `campaign_sync` or HTTP response cleanly replaces this optimistic entry.
@@ -455,8 +468,9 @@ export function createTableViewModel(
       });
       const now = new Date();
       const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      optimisticId = `ooc-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const optimisticMsg: TableMessage = {
-        id: `ooc-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: optimisticId,
         channel: effectiveChannelId,
         authorId: senderId,
         authorName: asRole === 'human_kp' ? 'KP (你)' : sender?.name || '你',
@@ -500,8 +514,25 @@ export function createTableViewModel(
         images: attachedImages,
       });
       store.setState({ campaign: res.campaign });
+      return true;
     } catch {
+      // The notice centre already surfaced the error (see noticeViewModel).
       await reconcileFromServer();
+      if (optimisticId) {
+        const staleId = optimisticId;
+        store.setState((prev) =>
+          prev.campaign
+            ? {
+                ...prev,
+                campaign: {
+                  ...prev.campaign,
+                  tableMessages: prev.campaign.tableMessages.filter((m) => m.id !== staleId),
+                },
+              }
+            : prev
+        );
+      }
+      return countServerCopies() > serverCopiesBefore;
     } finally {
       store.setState({ isBusy: false });
     }

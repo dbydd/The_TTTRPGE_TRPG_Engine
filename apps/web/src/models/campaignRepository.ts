@@ -30,12 +30,16 @@ export type PiStatusPayload = Awaited<ReturnType<typeof trpgApi.getPiStatus>>;
 
 export type TrpgApiClient = typeof trpgApi;
 
+/** Lifecycle of the realtime socket, surfaced so the UI can show drops. */
+export type RealtimeStatus = 'connecting' | 'online' | 'reconnecting';
+
 export interface CampaignRepository extends TrpgApiClient {
   setViewerRole?: (role: UserRole) => void;
   connectRealtime: (
     onSync: (event: RealtimeSyncEvent) => void,
     onAgentTrace?: (payload: AgentTraceWsPayload) => void,
-    onWidgetEvent?: (event: WidgetHostDispatchEvent) => void
+    onWidgetEvent?: (event: WidgetHostDispatchEvent) => void,
+    onStatus?: (status: RealtimeStatus) => void
   ) => () => void;
 }
 
@@ -72,7 +76,8 @@ export const httpCampaignRepository: CampaignRepository = {
   connectRealtime(
     onSync: (event: RealtimeSyncEvent) => void,
     onAgentTrace?: (payload: AgentTraceWsPayload) => void,
-    onWidgetEvent?: (event: WidgetHostDispatchEvent) => void
+    onWidgetEvent?: (event: WidgetHostDispatchEvent) => void,
+    onStatus?: (status: RealtimeStatus) => void
   ): () => void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
       return () => {};
@@ -83,6 +88,14 @@ export const httpCampaignRepository: CampaignRepository = {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let attempt = 0;
+    let everOpened = false;
+    const reportStatus = (status: RealtimeStatus) => {
+      try {
+        onStatus?.(status);
+      } catch {
+        // status listeners must not break the socket loop
+      }
+    };
 
     const clearTimers = () => {
       if (reconnectTimer !== null) {
@@ -131,6 +144,8 @@ export const httpCampaignRepository: CampaignRepository = {
           return;
         }
         attempt = 0;
+        everOpened = true;
+        reportStatus('online');
         try {
           socket.send(JSON.stringify({ type: 'set_role', role: currentRealtimeRole }));
         } catch {
@@ -197,6 +212,7 @@ export const httpCampaignRepository: CampaignRepository = {
           heartbeatTimer = null;
         }
         if (!disposed) {
+          reportStatus(everOpened ? 'reconnecting' : 'connecting');
           scheduleReconnect();
         }
       };
@@ -222,6 +238,7 @@ export const httpCampaignRepository: CampaignRepository = {
       document.addEventListener('visibilitychange', handleVisibility);
     }
 
+    reportStatus('connecting');
     openSocket();
 
     return () => {

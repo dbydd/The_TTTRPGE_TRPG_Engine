@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   MOBILE_TAB_ORDER,
+  deriveAiActivity,
   useAppSelector,
   useAppearanceSelector,
   useAppearanceViewModel,
@@ -26,6 +27,8 @@ import { PaneErrorBoundary } from './components/PaneErrorBoundary';
 import { WorkbenchModals } from './components/WorkbenchModals';
 import { LiquidBackdrop } from './components/liquid/LiquidBackdrop';
 import { AppearancePanel } from './components/liquid/AppearancePanel';
+import { NoticeStack, RealtimeDot } from './components/liquid/NoticeStack';
+import { AiActivityPill } from './components/liquid/AiActivityPill';
 import {
   useAppearanceDocumentSync,
   useLiquidInteractions,
@@ -95,6 +98,7 @@ export const App: React.FC = () => {
     userRole,
     mobileTab,
     mobileBridgeNotice,
+    realtimeStatus,
   } = useAppSelector((s) => ({
     campaignId: s.campaign?.id ?? null,
     campaignTitle: s.campaign?.title ?? '',
@@ -105,7 +109,9 @@ export const App: React.FC = () => {
     userRole: s.userRole,
     mobileTab: s.mobileTab,
     mobileBridgeNotice: s.mobileBridgeNotice,
+    realtimeStatus: s.realtimeStatus,
   }));
+  const aiActivity = useAppSelector((s) => deriveAiActivity(s.campaign));
   const { prefs, effectiveMotion, layoutMode, tabDirection, menuOpen, panelOpen } =
     useAppearanceSelector((s) => ({
       prefs: s.prefs,
@@ -165,12 +171,22 @@ export const App: React.FC = () => {
             <h1 className="brand-wordmark">
               TTTRPGE<span>.</span>
             </h1>
-            <div className="topbar-project-bar" title={`当前绑定战役 ID：${campaignId}`}>
+            <div
+              className="topbar-project-bar"
+              title={`当前绑定战役 ID：${campaignId}`}
+              data-ai-busy={aiActivity.busy ? '' : undefined}
+            >
               <span className="lg-campaign-chip">
-                <span className="lg-live-dot" aria-hidden="true" />
+                <RealtimeDot status={realtimeStatus} />
                 <span className="lg-campaign-title">{campaignTitle || campaignId}</span>
                 <span className="lg-campaign-id">{campaignId}</span>
               </span>
+              <AiActivityPill
+                activity={aiActivity}
+                onActivate={
+                  isPortrait ? () => appearanceVM.navigateTab(aiActivity.targetTab) : undefined
+                }
+              />
             </div>
           </div>
 
@@ -335,7 +351,7 @@ export const App: React.FC = () => {
               <span className="lg-sheet-grabber" aria-hidden="true" />
               <header className="lg-panel-head">
                 <span className="lg-panel-title">
-                  <span className="lg-live-dot" aria-hidden="true" />
+                  <RealtimeDot status={realtimeStatus} />
                   {campaignTitle || campaignId}
                 </span>
                 <button
@@ -406,6 +422,7 @@ export const App: React.FC = () => {
         )}
 
         <AppearancePanel />
+        <NoticeStack />
         <WorkbenchModals />
       </div>
     </>

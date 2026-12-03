@@ -633,8 +633,16 @@
   text-shadow: 0 0 18px var(--accent-glow);
 }
 
-/* Horizontally scrollable presence row: fade the trailing edge as a scroll hint. */
-.agent-roster {
+/* Desktop: wrap so every member stays visible (the strip used to clip AI 队友). */
+.app-shell[data-layout='desktop'] .agent-roster {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 8px;
+  overflow-x: visible;
+}
+
+/* Portrait: swipeable strip with a right-edge fade hinting at more members. */
+.app-shell[data-layout='portrait'] .agent-roster {
   -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
   mask-image: linear-gradient(90deg, #000 calc(100% - 36px), transparent);
   padding-right: 36px;
@@ -1895,5 +1903,297 @@
   }
   100% {
     transform: translate(0, 0) scale(1);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Notice stack — transport errors, slow AI turns, realtime drops
+   (rendered by components/liquid/NoticeStack.tsx from noticeViewModel)
+   -------------------------------------------------------------------------- */
+.lg-notice-stack {
+  position: fixed;
+  top: calc(var(--topbar-h) + var(--shell-gap) * 2);
+  right: calc(var(--shell-gap) + 4px);
+  z-index: 1300;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  width: min(380px, calc(100vw - 24px));
+  pointer-events: none;
+}
+
+.app-shell[data-layout='portrait'] .lg-notice-stack {
+  top: calc(env(safe-area-inset-top, 0px) + var(--mobile-topbar-h) + 18px);
+  right: 50%;
+  transform: translateX(50%);
+  align-items: stretch;
+}
+
+.lg-notice {
+  --lg-notice-tone: var(--bridge);
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: start;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 12px 12px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--lg-notice-tone) 38%, var(--glass-border));
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--lg-notice-tone) 16%, transparent), transparent 60%),
+    var(--glass-fill-modal);
+  backdrop-filter: var(--glass-filter);
+  -webkit-backdrop-filter: var(--glass-filter);
+  box-shadow: var(--glass-inner), var(--glass-shadow-lg);
+  color: var(--text-primary);
+  overflow: hidden;
+  pointer-events: auto;
+  animation: lgNoticeIn var(--t-slow) var(--ease-spring) backwards;
+}
+
+.lg-notice.is-error {
+  --lg-notice-tone: var(--hazard);
+}
+.lg-notice.is-warning {
+  --lg-notice-tone: var(--accent);
+}
+.lg-notice.is-success {
+  --lg-notice-tone: var(--safe);
+}
+.lg-notice.is-progress {
+  --lg-notice-tone: var(--accent);
+}
+
+.lg-notice-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--lg-notice-tone);
+  background: color-mix(in srgb, var(--lg-notice-tone) 16%, transparent);
+  box-shadow: 0 0 18px -4px var(--lg-notice-tone);
+}
+
+.lg-notice-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 3px;
+}
+
+.lg-notice-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.lg-notice-elapsed {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--lg-notice-tone);
+}
+
+.lg-notice-detail {
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.lg-notice-action {
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--lg-notice-tone) 50%, transparent);
+  background: color-mix(in srgb, var(--lg-notice-tone) 18%, transparent);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lg-notice-close {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+}
+
+.lg-notice-close:hover,
+.lg-notice-close:focus-visible {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.lg-notice-timer {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: 100%;
+  transform-origin: left center;
+  background: linear-gradient(90deg, transparent, var(--lg-notice-tone));
+  opacity: 0.7;
+  animation: lgNoticeTimer linear forwards;
+}
+
+.lg-notice.is-progress::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--lg-notice-tone), transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  animation: lgNoticeSweep 1.6s var(--ease-in-out) infinite;
+}
+
+/* Realtime dot states on the campaign chip */
+.lg-realtime-dot.is-connecting,
+.lg-realtime-dot.is-reconnecting {
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
+}
+.lg-realtime-dot.is-connecting::after,
+.lg-realtime-dot.is-reconnecting::after {
+  border-color: var(--accent);
+  animation-duration: 1s;
+}
+
+@keyframes lgNoticeIn {
+  from {
+    transform: translateY(-14px) scale(0.94);
+    opacity: 0;
+  }
+}
+
+@keyframes lgNoticeTimer {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes lgNoticeSweep {
+  from {
+    background-position: -40% 0;
+  }
+  to {
+    background-position: 140% 0;
+  }
+}
+
+:root[data-motion='reduced'] .lg-notice-timer {
+  display: none;
+}
+
+/* --------------------------------------------------------------------------
+   AI activity pill — topbar, visible from every pane/tab
+   -------------------------------------------------------------------------- */
+.lg-ai-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 320px;
+  padding: 4px 12px 4px 5px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--glass-border));
+  background:
+    linear-gradient(110deg, transparent 20%, color-mix(in srgb, var(--accent) 22%, transparent) 50%, transparent 80%)
+      0 0 / 220% 100% no-repeat,
+    color-mix(in srgb, var(--accent) 10%, rgba(255, 255, 255, 0.04));
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: default;
+  overflow: hidden;
+  animation:
+    lgAiPillIn var(--t-slow) var(--ease-spring) backwards,
+    lgAiPillShimmer 2.4s var(--ease-in-out) infinite;
+}
+
+.app-shell[data-layout='portrait'] .lg-ai-pill {
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.lg-ai-pill-orb {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--accent-ink);
+  background: radial-gradient(circle at 35% 30%, #ffe2a3, var(--accent) 60%, #b97a12);
+  box-shadow: 0 0 14px -2px var(--accent-glow);
+  animation: lgAiOrbPulse 1.4s var(--ease-in-out) infinite;
+}
+
+.lg-ai-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lg-ai-pill-time {
+  flex-shrink: 0;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+/* Portrait: the pill takes the campaign chip's slot while the AI works. */
+.app-shell[data-layout='portrait'] .topbar-project-bar[data-ai-busy] .lg-campaign-chip {
+  display: none;
+}
+
+@keyframes lgAiPillIn {
+  from {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+}
+
+@keyframes lgAiPillShimmer {
+  from {
+    background-position: 130% 0, 0 0;
+  }
+  to {
+    background-position: -130% 0, 0 0;
+  }
+}
+
+@keyframes lgAiOrbPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 10px -2px var(--accent-glow);
+  }
+  50% {
+    transform: scale(1.12);
+    box-shadow: 0 0 18px 0 var(--accent-glow);
   }
 }

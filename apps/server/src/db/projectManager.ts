@@ -525,7 +525,7 @@ export function buildTemplateCampaign(options: InitCampaignOptions): CampaignSna
         triggeredLoreIds: ['lore-world-1'],
         activeSwipe: 0,
         swipes: [
-          `夜色微凉，故事在「${loc}」正式开启。你可以先在右侧玩家聊天室与队友或 KP 交流，或者直接在下方给你的角色下达第一条导演指令。`,
+          `夜色微凉，故事在「${loc}」正式开启。你可以先在玩家聊天室与队友或 KP 交流，或者直接在下方给你的角色下达第一条导演指令。`,
         ],
       },
     ],

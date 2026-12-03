@@ -34,6 +34,8 @@ import {
   useTableViewModel,
   useWorkspaceViewModel,
   type MentionSuggestion,
+  adaptCopyForLayout,
+  useAppearanceSelector,
 } from '../viewmodels';
 import { RichMarkdown } from './RichMarkdown';
 import {
@@ -44,6 +46,7 @@ import {
 
 export const TablePane: React.FC = () => {
   const tableVM = useTableViewModel();
+  const layoutMode = useAppearanceSelector((s) => s.layoutMode);
   const canvasVM = useCanvasViewModel();
   const workspaceVM = useWorkspaceViewModel();
   const state = useAppSelector((s) => ({
@@ -62,6 +65,7 @@ export const TablePane: React.FC = () => {
   const [groupName, setGroupName] = useState('');
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
   const [diceBarOpen, setDiceBarOpen] = useState(false);
+  const [diceSubmitting, setDiceSubmitting] = useState(false);
   const [diceActionMode, setDiceActionMode] = useState<'request' | 'roll'>(
     state.userRole === 'human_kp' ? 'request' : 'roll'
   );
@@ -434,7 +438,12 @@ export const TablePane: React.FC = () => {
       return;
     }
     const attached = pendingImages.length > 0 ? [...pendingImages] : undefined;
-    void tableVM.sendMessage(trimmed, currentChannel.id, undefined, attached);
+    void tableVM.sendMessage(trimmed, currentChannel.id, undefined, attached).then((delivered) => {
+      if (delivered) return;
+      // Never reached the server: give the player their words back instead of losing them.
+      setDraft((cur) => (cur.trim() ? cur : trimmed));
+      if (attached) setPendingImages((cur) => (cur.length > 0 ? cur : attached));
+    });
     setDraft('');
     setPendingImages([]);
     setUploadError(null);
@@ -890,7 +899,7 @@ export const TablePane: React.FC = () => {
                                 },
                               })
                             }
-                            title="将本条聊天消息作为结构化事件推往右侧当前自定义画布"
+                            title="将本条聊天消息作为结构化事件推往当前自定义画布"
                           >
                             <LayoutGrid size={12} />
                             推往画布
@@ -1586,64 +1595,76 @@ export const TablePane: React.FC = () => {
               <button
                 type="button"
                 className="btn-primary"
+                disabled={diceSubmitting}
+                aria-busy={diceSubmitting}
                 onClick={async () => {
-                  const quickModifiers = buildQuickModifiers();
-                  if (userRole === 'human_kp' && diceActionMode === 'request') {
-                    const actors =
-                      diceSelectedActors.length > 0
-                        ? diceSelectedActors
-                        : [campaign.puppets[0]?.name || '全体调查员'];
-                    await tableVM.requestChecks({
-                      channel: currentChannel.id,
-                      checks: actors.map((actorName) => {
-                        const sheetTarget =
-                          diceDirection === 'raw'
-                            ? null
-                            : diceSelectedActors.length > 1
-                              ? (lookupPuppetTarget(actorName, diceSkill) ?? diceTarget)
-                              : diceTarget;
-                        return {
-                          actorName,
-                          skill: diceSkill.trim() || '检定',
-                          expression: diceExpr.trim() || '1d100',
-                          target: sheetTarget,
-                          ruleDirection: diceDirection,
-                          difficulty: diceDifficulty,
-                          secret: diceSecret,
-                          reason: diceReason.trim() || undefined,
-                          modifiers: quickModifiers,
-                        };
-                      }),
-                    });
-                  } else {
-                    const chosenActor =
-                      userRole === 'human_kp' && diceSelectedActors.length === 1
-                        ? diceSelectedActors[0]
-                        : undefined;
-                    await tableVM.customRoll({
-                      channel: currentChannel.id,
-                      expression: diceExpr,
-                      skill: diceSkill,
-                      target: diceDirection === 'raw' ? null : diceTarget,
-                      ruleDirection: diceDirection,
-                      difficulty: diceDifficulty,
-                      modifiers: quickModifiers,
-                      actorName: chosenActor,
-                      reason: diceReason.trim() || undefined,
-                      secret: diceSecret,
-                    });
+                  if (diceSubmitting) return;
+                  setDiceSubmitting(true);
+                  try {
+                    const quickModifiers = buildQuickModifiers();
+                    if (userRole === 'human_kp' && diceActionMode === 'request') {
+                      const actors =
+                        diceSelectedActors.length > 0
+                          ? diceSelectedActors
+                          : [campaign.puppets[0]?.name || '全体调查员'];
+                      await tableVM.requestChecks({
+                        channel: currentChannel.id,
+                        checks: actors.map((actorName) => {
+                          const sheetTarget =
+                            diceDirection === 'raw'
+                              ? null
+                              : diceSelectedActors.length > 1
+                                ? (lookupPuppetTarget(actorName, diceSkill) ?? diceTarget)
+                                : diceTarget;
+                          return {
+                            actorName,
+                            skill: diceSkill.trim() || '检定',
+                            expression: diceExpr.trim() || '1d100',
+                            target: sheetTarget,
+                            ruleDirection: diceDirection,
+                            difficulty: diceDifficulty,
+                            secret: diceSecret,
+                            reason: diceReason.trim() || undefined,
+                            modifiers: quickModifiers,
+                          };
+                        }),
+                      });
+                    } else {
+                      const chosenActor =
+                        userRole === 'human_kp' && diceSelectedActors.length === 1
+                          ? diceSelectedActors[0]
+                          : undefined;
+                      await tableVM.customRoll({
+                        channel: currentChannel.id,
+                        expression: diceExpr,
+                        skill: diceSkill,
+                        target: diceDirection === 'raw' ? null : diceTarget,
+                        ruleDirection: diceDirection,
+                        difficulty: diceDifficulty,
+                        modifiers: quickModifiers,
+                        actorName: chosenActor,
+                        reason: diceReason.trim() || undefined,
+                        secret: diceSecret,
+                      });
+                    }
+                    setDiceReason('');
+                    setDiceModVal(0);
+                    setDiceModLabel('');
+                    setDiceBarOpen(false);
+                  } catch {
+                    // 失败提示由通知中心统一展示；面板保持打开，参数不丢。
+                  } finally {
+                    setDiceSubmitting(false);
                   }
-                  setDiceReason('');
-                  setDiceModVal(0);
-                  setDiceModLabel('');
-                  setDiceBarOpen(false);
                 }}
               >
-                {userRole === 'human_kp' && diceActionMode === 'request'
-                  ? diceSelectedActors.length > 1
-                    ? `并行发起 ${diceSelectedActors.length} 张检定卡`
-                    : '发起待检定卡'
-                  : '召唤骰娘掷骰'}
+                {diceSubmitting
+                  ? '骰娘掷骰中…'
+                  : userRole === 'human_kp' && diceActionMode === 'request'
+                    ? diceSelectedActors.length > 1
+                      ? `并行发起 ${diceSelectedActors.length} 张检定卡`
+                      : '发起待检定卡'
+                    : '召唤骰娘掷骰'}
               </button>
             </div>
           </div>
@@ -1786,7 +1807,7 @@ export const TablePane: React.FC = () => {
               onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
               onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
               onKeyDown={handleKeyDown}
-              placeholder={composerPlaceholder}
+              placeholder={adaptCopyForLayout(composerPlaceholder, layoutMode)}
               aria-label="玩家聊天室输入框"
             />
             <button
@@ -1966,7 +1987,7 @@ export const TablePane: React.FC = () => {
                         setSettingMapBg(false);
                       }
                     }}
-                    title="将此图片设为地图底图，并自动挂载/切换到右侧「探索地图」标签页"
+                    title="将此图片设为地图底图，并自动挂载/切换到画布「探索地图」标签页"
                   >
                     <MapIcon size={13} />
                     {settingMapBg ? '挂载中...' : '设为地图底图'}

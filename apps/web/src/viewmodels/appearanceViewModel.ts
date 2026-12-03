@@ -61,6 +61,19 @@ export interface AppearanceViewModel {
   stepTab: (delta: -1 | 1) => boolean;
 }
 
+/**
+ * Adapts copy written for the desktop three-pane layout to the current shell:
+ * drops keyboard-only hints (Shift+Enter) and pane-direction words that make
+ * no sense when only one pane is visible.
+ */
+export function adaptCopyForLayout(text: string, layoutMode: LayoutMode): string {
+  if (layoutMode !== 'portrait') return text;
+  return text
+    .replace(/[（(]\s*Shift\s*\+\s*Enter\s*换行\s*[)）]/g, '')
+    .replace(/右侧(自定义)?画布/g, '画布')
+    .replace(/左侧聊天区/g, '聊天区');
+}
+
 export function resolveEffectiveMotion(
   prefs: AppearancePreferences,
   systemReducedMotion: boolean

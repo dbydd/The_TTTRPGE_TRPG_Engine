@@ -440,7 +440,7 @@ export const CanvasPane: React.FC = () => {
           <div className="canvas-template-drawer-head">
             <span className="canvas-template-drawer-title">
               <LayoutGrid size={14} />
-              预制模板库（点击即注册为右侧标签页）
+              预制模板库（点击即注册为画布标签页）
             </span>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
               <button
@@ -578,7 +578,7 @@ export const CanvasPane: React.FC = () => {
               </div>
               <h3 className="canvas-blank-title">空白可编程自定义画布区</h3>
               <p className="canvas-blank-desc">
-                右侧画板默认完全留空，不再硬编码固定模块。你可以按需安装预制模板、编写自定义 HTML/JS 组件，或让 KP 现场热生成并自动注册为顶部标签页，且支持与左侧聊天区、人偶舞台区的双向实时事件通信。
+                画布默认完全留空，不再硬编码固定模块。你可以按需安装预制模板、编写自定义 HTML/JS 组件，或让 KP 现场热生成并自动注册为顶部标签页，且支持与聊天区、人偶舞台区的双向实时事件通信。
               </p>
               {!isReadOnly && (
                 <div className="canvas-blank-cta">
@@ -671,7 +671,7 @@ export const CanvasPane: React.FC = () => {
                 type="button"
                 className={`btn-text ${bridgePanelOpen ? 'bridge-link' : ''}`}
                 onClick={() => setBridgePanelOpen((v) => !v)}
-                title="查看右侧自定义区 ↔ 左侧聊天区/人偶区的双向事件通信日志"
+                title="查看画布 ↔ 聊天区/人偶区的双向事件通信日志"
               >
                 <Activity size={12} />
                 事件 ({campaign.bridgeLogs.length})
@@ -739,13 +739,13 @@ export const CanvasPane: React.FC = () => {
               <div className="canvas-bridge-drawer-list">
                 {campaign.bridgeLogs.length === 0 ? (
                   <div className="bridge-log-entry">
-                    暂无事件记录。在画布中触发交互，或在左侧聊天区/人偶区点击「推往画布」即可观察双向事件流。
+                    暂无事件记录。在画布中触发交互，或在聊天区/人偶区点击「推往画布」即可观察双向事件流。
                   </div>
                 ) : (
                   campaign.bridgeLogs.slice(0, 12).map((item) => (
                     <div key={item.id} className="bridge-log-entry tabular">
                       [{item.time}]{' '}
-                      {item.direction === 'widget_to_host' ? '画布 → 左侧' : '左侧 → 画布'}：
+                      {item.direction === 'widget_to_host' ? '画布 → 聊天/舞台' : '聊天/舞台 → 画布'}：
                       {item.summary}
                     </div>
                   ))

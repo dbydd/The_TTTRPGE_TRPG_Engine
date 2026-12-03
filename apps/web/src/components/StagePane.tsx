@@ -17,11 +17,14 @@ import {
   useCanvasViewModel,
   useStageViewModel,
   useWorkspaceViewModel,
+  adaptCopyForLayout,
+  useAppearanceSelector,
 } from '../viewmodels';
 import { RichMarkdown } from './RichMarkdown';
 
 export const StagePane: React.FC = () => {
   const stageVM = useStageViewModel();
+  const layoutMode = useAppearanceSelector((s) => s.layoutMode);
   const canvasVM = useCanvasViewModel();
   const workspaceVM = useWorkspaceViewModel();
   const state = useAppSelector((s) => ({
@@ -137,7 +140,10 @@ export const StagePane: React.FC = () => {
     if (!view.canSubmit) return;
     const textToSend = draft;
     setDraft('');
-    void stageVM.submitOrWake(textToSend, kpTargetId);
+    void stageVM.submitOrWake(textToSend, kpTargetId).then((ok) => {
+      // 失败时把草稿还给玩家（错误提示由通知中心给出），除非期间已经输入了新内容。
+      if (!ok && textToSend.trim()) setDraft((cur) => (cur.trim() ? cur : textToSend));
+    });
   };
 
   // IME-safe Enter handler: never submits while Chinese/Japanese IME composition is active!
@@ -435,7 +441,7 @@ export const StagePane: React.FC = () => {
                                 },
                               })
                             }
-                            title="将本段舞台演出作为结构化事件推往右侧当前自定义画布"
+                            title="将本段舞台演出作为结构化事件推往当前自定义画布"
                           >
                             <LayoutGrid size={13} />
                             推往画布
@@ -571,7 +577,7 @@ export const StagePane: React.FC = () => {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={view.composerPlaceholder}
+              placeholder={adaptCopyForLayout(view.composerPlaceholder, layoutMode)}
               aria-label="人偶区输入框"
             />
             <button

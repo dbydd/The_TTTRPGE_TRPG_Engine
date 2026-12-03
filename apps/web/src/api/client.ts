@@ -57,20 +57,147 @@ export function getApiViewerRole(): UserRole {
   return activeViewerRole;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-TTTRPGE-Role': activeViewerRole,
-      ...(init?.headers || {}),
-    },
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(err || `HTTP ${res.status}`);
+// ---------------------------------------------------------------------------
+// Request activity channel
+//
+// Every `apiJson` call reports its lifecycle to subscribers so the UI layer
+// (see `viewmodels/noticeViewModel.ts`) can surface failures and long waits
+// instead of swallowing them. The transport never aborts long requests on its
+// own: AI turns legitimately take minutes on slow/free models, so we only emit
+// a `slow` signal and let the UI explain the wait.
+// ---------------------------------------------------------------------------
+
+export type ApiErrorKind = 'http' | 'network';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly kind: ApiErrorKind;
+  readonly method: string;
+  readonly path: string;
+
+  constructor(opts: {
+    message: string;
+    status: number;
+    kind: ApiErrorKind;
+    method: string;
+    path: string;
+  }) {
+    super(opts.message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.kind = opts.kind;
+    this.method = opts.method;
+    this.path = opts.path;
   }
-  return res.json() as Promise<T>;
+}
+
+export interface ApiRequestInfo {
+  id: number;
+  method: string;
+  /** Path without query string, e.g. `/api/table/message`. */
+  path: string;
+  startedAt: number;
+}
+
+export type ApiActivityEvent =
+  | { type: 'slow'; request: ApiRequestInfo }
+  | { type: 'settled'; request: ApiRequestInfo; ok: boolean }
+  | { type: 'error'; request: ApiRequestInfo; error: ApiError };
+
+type ApiActivityListener = (event: ApiActivityEvent) => void;
+
+const apiActivityListeners = new Set<ApiActivityListener>();
+let apiRequestSeq = 0;
+/** Requests slower than this emit a `slow` event (never aborted). */
+export const API_SLOW_THRESHOLD_MS = 12_000;
+
+export function subscribeApiActivity(listener: ApiActivityListener): () => void {
+  apiActivityListeners.add(listener);
+  return () => {
+    apiActivityListeners.delete(listener);
+  };
+}
+
+function emitApiActivity(event: ApiActivityEvent): void {
+  for (const listener of apiActivityListeners) {
+    try {
+      listener(event);
+    } catch {
+      // listeners must never break the transport
+    }
+  }
+}
+
+/** Extracts a human-readable message from an error response body. */
+export function parseApiErrorBody(raw: string, status: number): string {
+  const text = (raw || '').trim();
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+      if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+    } catch {
+      // not JSON
+    }
+    if (!/^\s*</.test(text)) return text.slice(0, 300);
+  }
+  return `HTTP ${status}`;
+}
+
+async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const request: ApiRequestInfo = {
+    id: ++apiRequestSeq,
+    method,
+    path: url.split('?')[0] || url,
+    startedAt: Date.now(),
+  };
+  const slowTimer = setTimeout(
+    () => emitApiActivity({ type: 'slow', request }),
+    API_SLOW_THRESHOLD_MS
+  );
+  let ok = false;
+  try {
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...init,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-TTTRPGE-Role': activeViewerRole,
+          ...(init?.headers || {}),
+        },
+      });
+    } catch (cause) {
+      const error = new ApiError({
+        message: cause instanceof Error && cause.message ? cause.message : '网络请求失败',
+        status: 0,
+        kind: 'network',
+        method,
+        path: request.path,
+      });
+      emitApiActivity({ type: 'error', request, error });
+      throw error;
+    }
+    if (!res.ok) {
+      const raw = await res.text().catch(() => '');
+      const error = new ApiError({
+        message: parseApiErrorBody(raw, res.status),
+        status: res.status,
+        kind: 'http',
+        method,
+        path: request.path,
+      });
+      emitApiActivity({ type: 'error', request, error });
+      throw error;
+    }
+    const data = (await res.json()) as T;
+    ok = true;
+    return data;
+  } finally {
+    clearTimeout(slowTimer);
+    emitApiActivity({ type: 'settled', request, ok });
+  }
 }
 
 export const trpgApi = {
