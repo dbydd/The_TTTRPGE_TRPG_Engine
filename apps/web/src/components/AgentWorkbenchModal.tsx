@@ -2702,7 +2702,7 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                               已绑定跨团共享身份「{agent.sharedRef.sharedId}」
                             </div>
                             <div className="s-row-desc">
-                              AGENTS.md、持久 Pi 会话（.pi-sessions：{agent.sharedRef.syncSession === false ? '本团独立' : '跨团实时共享'}）与 Hindsight 私有记忆库（tttrpge-shared-agent-{agent.sharedRef.sharedId}）将与其他引用该身份的战役实时共享。
+                              AGENTS.md、持久 Pi 会话（.pi-sessions：{agent.sharedRef.syncSession === false ? '本团独立' : '跨团实时共享'}）、专属表情包（{agent.sharedRef.syncStickers === false ? '仅本团' : '跨团实时共享'}）与 Hindsight 私有记忆库（tttrpge-shared-agent-{agent.sharedRef.sharedId}）将与其他引用该身份的战役实时共享。
                             </div>
                           </div>
                           <div className="s-row-ctrl">

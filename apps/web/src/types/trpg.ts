@@ -189,6 +189,7 @@ export interface SharedAgentRef {
   syncAgentsMd?: boolean;
   syncMemoryBank?: boolean;
   syncSession?: boolean;
+  syncStickers?: boolean;
   syncWorkspace?: boolean;
   syncProfile?: boolean;
 }
@@ -334,7 +335,8 @@ export interface StickerItem {
   id: string;
   name: string;
   url: string;
-  source: 'project' | 'builtin';
+  caption?: string;
+  source: 'project' | 'shared' | 'builtin';
 }
 
 export interface TableImageAttachment {
@@ -623,6 +625,8 @@ export interface SharedAgentSummary {
   hasPuppetCard: boolean;
   hasPiSession?: boolean;
   sessionFileCount?: number;
+  hasStickers?: boolean;
+  stickerCount?: number;
   puppetName?: string;
   workspaceFileCount: number;
   memoryEntryCount: number;

@@ -44,6 +44,8 @@ import { PiObservatoryService } from '../piObservatoryService';
 import { ProjectWatcherService } from '../projectWatcher';
 import type { RealtimeHub } from '../realtimeHub';
 import { StageOrchestrator } from '../stageOrchestrator';
+import { StickerService } from '../stickerService';
+import { serveStaticFile } from '../../http/responses';
 import type { AgentExportBundle, SharedAgentSummary } from '../../types';
 
 const tempDirs: string[] = [];
@@ -873,5 +875,112 @@ describe('Per-Agent Usage, Cache Hit, Cost Pricing & Compaction System Notices',
       query: 'KP_ONLY_SECRET_VAULT_PASSWORD_999',
     });
     expect(leakCheck.matches).toHaveLength(0);
+  });
+
+  test('publishes per-agent & vault-wide stickers into shared vault and resolves/serves them live across campaigns', async () => {
+    const sharedVaultDir = makeTempDir('tttrpge-shared-stk-vault-');
+    const campADir = makeTempDir('tttrpge-stk-camp-a-');
+    const campBDir = makeTempDir('tttrpge-stk-camp-b-');
+    const builtinDir = makeTempDir('tttrpge-stk-builtin-');
+
+    initCampaignDirectory(campADir, { title: 'Sticker A', template: 'blank', campaignId: 'stk-a' });
+    initCampaignDirectory(campBDir, { title: 'Sticker B', template: 'blank', campaignId: 'stk-b' });
+
+    const pmA = new ProjectManager({ projectDir: campADir });
+    const storeA = pmA.getStore();
+    const campA = storeA.load();
+    campA.modelConfig.sharedAgentsDir = sharedVaultDir;
+    const plA = campA.agents.find((a) => a.kind === 'ai_pl')!;
+    const kpA = campA.agents.find((a) => a.kind === 'kp')!;
+    storeA.save(campA);
+
+    // Seed Campaign A stickers (one matching plA, one matching kpA) + captions.json
+    const stickersDirA = storeA.getStickersDir();
+    fs.mkdirSync(stickersDirA, { recursive: true });
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    fs.writeFileSync(path.join(stickersDirA, `${plA.name}-开心比耶.png`), pngBytes);
+    fs.writeFileSync(path.join(stickersDirA, `${kpA.name}-暗骰警告.png`), pngBytes);
+    fs.writeFileSync(
+      path.join(stickersDirA, 'captions.json'),
+      JSON.stringify({
+        [`${plA.name}-开心比耶.png`]: `${plA.name}专属：开心比耶`,
+        [`${kpA.name}-暗骰警告.png`]: `${kpA.name}专属：暗骰警告`,
+      }),
+      'utf8'
+    );
+
+    // Also add one vault-wide shared sticker in <sharedVaultDir>/stickers/
+    const vaultStickersDir = path.join(sharedVaultDir, 'stickers');
+    fs.mkdirSync(vaultStickersDir, { recursive: true });
+    fs.writeFileSync(path.join(vaultStickersDir, '全桌通用-干杯.png'), pngBytes);
+
+    // Publish plA -> ONLY plA's sticker + caption copies into <sharedVaultDir>/shared-pl/stickers/
+    const pub = await publishAgentToSharedVault({
+      projectDir: campADir,
+      camp: campA,
+      agent: plA,
+      sharedId: 'shared-pl',
+      linkAsSharedRef: true,
+    });
+    storeA.save(campA);
+    expect(pub.copiedStickerFiles).toBe(1);
+    expect(pub.summary.hasStickers).toBe(true);
+    expect(pub.summary.stickerCount).toBe(1);
+    expect(fs.existsSync(path.join(sharedVaultDir, 'shared-pl', 'stickers', `${plA.name}-开心比耶.png`))).toBe(true);
+    expect(fs.existsSync(path.join(sharedVaultDir, 'shared-pl', 'stickers', `${kpA.name}-暗骰警告.png`))).toBe(false);
+
+    // Mount into empty Campaign B as reference -> StickerService lists shared-agent & vault-wide stickers
+    const pmB = new ProjectManager({ projectDir: campBDir });
+    const storeB = pmB.getStore();
+    const campB = storeB.load();
+    campB.modelConfig.sharedAgentsDir = sharedVaultDir;
+    const mounted = await mountSharedAgentIntoCampaign({
+      projectDir: campBDir,
+      camp: campB,
+      sharedId: 'shared-pl',
+      mode: 'reference',
+    });
+    storeB.save(campB);
+    expect(mounted.agent.sharedRef?.syncStickers).toBe(true);
+
+    const stickerSvc = new StickerService(builtinDir);
+    const catalogB = stickerSvc.listProjectStickers(storeB);
+    const agentStk = catalogB.find((s) => s.name === `${plA.name}-开心比耶`);
+    const vaultStk = catalogB.find((s) => s.name === '全桌通用-干杯');
+    expect(agentStk?.source).toBe('shared');
+    expect(agentStk?.caption).toBe(`${plA.name}专属：开心比耶`);
+    expect(vaultStk?.source).toBe('shared');
+
+    // Vision resolution + HTTP static serving both work across campaigns
+    const vision = stickerSvc.resolveStickerVision(storeB, {
+      name: agentStk!.name,
+      url: agentStk!.url,
+    });
+    expect(vision?.dataUrl).toBeTruthy();
+
+    const ctxB = makeRouteContext(pmB);
+    ctxB.stickers = stickerSvc;
+    ctxB.paths = { repoRoot: campBDir, builtinStickersDir: builtinDir, webDistDir: '' };
+    const httpRes = await serveStaticFile(agentStk!.url, ctxB);
+    expect(httpRes.status).toBe(200);
+    const vaultHttpRes = await serveStaticFile(vaultStk!.url, ctxB);
+    expect(vaultHttpRes.status).toBe(200);
+
+    // System prompt addendum exposes shared stickers to AI sessions in Campaign B
+    const hubB = new PiSessionHub({
+      getStore: () => pmB.getStore(),
+      loadCampaign: () => pmB.getStore().load(),
+      saveCampaign: (_id, c) => pmB.getStore().save(c),
+      broadcastCampaign: () => {},
+      broadcastActivity: () => {},
+      listStickers: (s) => stickerSvc.listProjectStickers(s),
+      resolveStickerImage: (s, stk) => stickerSvc.resolveStickerImage(s, stk),
+      issueAuthoritativeRoll: async () => ({} as never),
+      triggerStageReactions: async () => [],
+      performPuppet: async () => ({ swipes: [''], modelUsed: 'demo', triggeredLoreIds: [] }),
+    });
+    const promptB = hubB.buildAgentSystemPrompt(mounted.agent, storeB.load(), campBDir);
+    expect(promptB).toContain(`${plA.name}-开心比耶`);
+    expect(promptB).toContain('全桌通用-干杯');
   });
 });

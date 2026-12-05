@@ -331,6 +331,7 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                               {sa.archetype || '共享桌友'}
                               {sa.puppetName ? ` · 含人偶「${sa.puppetName}」` : ''}
                               {sa.hasPiSession ? ` · 含持久会话(${sa.sessionFileCount ?? 1})` : ''}
+                              {sa.hasStickers ? ` · 表情包 ${sa.stickerCount ?? 0} 张` : ''}
                               {` · 工作区 ${sa.workspaceFileCount} 份 · 记忆 ${sa.memoryEntryCount} 条`}
                             </div>
                           </div>

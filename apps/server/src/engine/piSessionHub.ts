@@ -96,7 +96,7 @@ export interface StickerCatalogItem {
   name: string;
   url: string;
   caption?: string;
-  source: 'project' | 'builtin';
+  source: 'project' | 'shared' | 'builtin';
 }
 
 export interface StickerImageAttachment {
@@ -706,6 +706,17 @@ export class PiSessionHub {
     const wikiLoc = resolveLlmWikiDir(projectDir, camp);
     const bashOn = isAgentBashEnabled(agent, camp);
     const codemodeOn = isAgentCodemodeEnabled(agent, camp);
+    const store = this.host.getStore(camp.id);
+    const customStickers = (this.host.listStickers(store) || []).filter(
+      (s) => s.source !== 'builtin'
+    );
+    const sharedStickerNames = customStickers
+      .filter((s) => s.source === 'shared')
+      .map((s) => s.name);
+    const projectStickerNames = customStickers
+      .filter((s) => s.source === 'project')
+      .map((s) => s.name);
+
     return [
       ``,
       `## 运行时工作路径与工具权限说明（宿主机动态注入）`,
@@ -715,10 +726,21 @@ export class PiSessionHub {
       `  - Web 引用 URL：\`/assets/uploads/<文件名>\`；发图到聊天室可用 \`post_table_message(imagePaths=["assets/uploads/<文件名>"])\`；如果 MCP 生图工具直接返回图像块（base64 image），宿主也会自动落盘并收录到素材库。`,
       `- **本地 LLMWiki 知识库入口**：`,
       `  - 相对入口：\`llmwiki/INDEX.md\`${wikiLoc.isExternal ? `（外部挂载绝对路径：\`${wikiLoc.wikiDir}\`）` : `（绝对路径：\`${wikiLoc.wikiDir}\`）`}`,
+      ...(customStickers.length > 0
+        ? [
+            `- **可用自定义与共享表情包（\`post_table_message(stickerName=...)\` 直接引用）**：`,
+            ...(projectStickerNames.length > 0
+              ? [`  - 本团 \`stickers/\`：${projectStickerNames.map((n) => `\`${n}\``).join('、')}`]
+              : []),
+            ...(sharedStickerNames.length > 0
+              ? [`  - 共享角色/跨团图库：${sharedStickerNames.map((n) => `\`${n}\``).join('、')}`]
+              : []),
+          ]
+        : []),
       `- **沙箱与执行权限**：CodeMode 沙箱=${codemodeOn ? '已开启' : '已关闭'} · Bash 终端=${bashOn ? '已开启（受宿主机凭据与视角防火墙约束）' : '已关闭'}`,
       `- **个人完整会话历史回查（压缩后原文不丢失）**：即使触发上下文压缩，你自己的完整历史对话与工具记录也永久保留在个人会话档案中。需要核对被压缩前的原话、数值、线索或前团细节时，随时调用只读工具 \`search_my_history(query)\` 检索编号，再调用 \`read_my_history(aroundIndex/startIndex)\` 精读原文（严格仅限你本人历史，不可窥探他人会话）。`,
       ...(agent.sharedRef?.sharedId
-        ? [`- **跨团共享人物卡引用**：已挂载共享身份 \`${agent.sharedRef.sharedId}\`（AGENTS.md、持久 Pi 会话与共享记忆将跨战役同步）`]
+        ? [`- **跨团共享人物卡引用**：已挂载共享身份 \`${agent.sharedRef.sharedId}\`（AGENTS.md、持久 Pi 会话、专属表情包与共享记忆将跨战役同步）`]
         : []),
     ].join('\n');
   }

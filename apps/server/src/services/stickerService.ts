@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { ProjectStore } from '../db/projectManager';
 import type { StickerCatalogItem, StickerImageAttachment } from '../engine/piSessionHub';
+import {
+  getSharedAgentDir,
+  resolveAgentSharedStickersDir,
+  resolveSharedAgentsVaultDir,
+  resolveSharedVaultStickersDir,
+} from '../engine/sharedAgentVault';
+import type { CampaignSnapshot } from '../types';
 
 export interface ResolvedStickerVision {
   name: string;
@@ -62,6 +69,17 @@ function loadStickerCaptions(stickersDir: string): Record<string, string> {
   }
 }
 
+function loadCampaignBestEffort(store: ProjectStore): CampaignSnapshot | null {
+  try {
+    if (typeof (store as unknown as { load?: unknown }).load === 'function') {
+      return store.load();
+    }
+  } catch {
+    // ignore partial mock stores
+  }
+  return null;
+}
+
 export class StickerService {
   private readonly builtinStickersDir: string;
 
@@ -71,37 +89,98 @@ export class StickerService {
 
   listProjectStickers(store: ProjectStore): StickerCatalogItem[] {
     const out: StickerCatalogItem[] = [];
+    const seenNames = new Set<string>();
 
-    const projDir = store.getStickersDir();
-    const captions = loadStickerCaptions(projDir);
-    if (fs.existsSync(projDir)) {
-      for (const file of fs.readdirSync(projDir).sort()) {
+    const appendFromDir = (
+      dirPath: string | null | undefined,
+      source: StickerCatalogItem['source'],
+      buildUrl: (file: string) => string,
+      idPrefix: string
+    ) => {
+      if (!dirPath || !fs.existsSync(dirPath)) return;
+      const captions = loadStickerCaptions(dirPath);
+      let files: string[];
+      try {
+        files = fs.readdirSync(dirPath).sort();
+      } catch {
+        return;
+      }
+      for (const file of files) {
         const ext = path.extname(file).toLowerCase();
         if (!IMAGE_EXTS.has(ext) || file.startsWith('.')) continue;
         const stem = file.replace(/\.[^.]+$/, '');
-        const fullPath = path.join(projDir, file);
+        const normKey = stem.trim().toLowerCase();
+        if (seenNames.has(normKey)) continue;
+        seenNames.add(normKey);
+        const fullPath = path.join(dirPath, file);
         const caption =
           captions[file] ||
           captions[stem] ||
           (ext === '.svg' ? extractSvgTextCaption(fullPath) : undefined);
         out.push({
-          id: `stk-proj-${file}`,
+          id: `${idPrefix}-${file}`,
           name: stem,
-          url: `/assets/stickers/project/${encodeURIComponent(file)}`,
+          url: buildUrl(file),
           caption,
-          source: 'project',
+          source,
         });
+      }
+    };
+
+    // 1. Campaign-local `<projectDir>/stickers/`
+    const projDir = store.getStickersDir();
+    appendFromDir(
+      projDir,
+      'project',
+      (file) => `/assets/stickers/project/${encodeURIComponent(file)}`,
+      'stk-proj'
+    );
+
+    // 2. Shared Vault stickers (mounted shared agents + vault-wide shared stickers/)
+    const camp = loadCampaignBestEffort(store);
+    const projectDir =
+      typeof (store as unknown as { getProjectDir?: unknown }).getProjectDir === 'function'
+        ? store.getProjectDir()
+        : store.projectDir;
+    if (camp) {
+      const visitedSharedDirs = new Set<string>();
+      for (const ag of camp.agents) {
+        const agStickersDir = resolveAgentSharedStickersDir(projectDir, camp, ag);
+        if (!agStickersDir || visitedSharedDirs.has(agStickersDir)) continue;
+        visitedSharedDirs.add(agStickersDir);
+        const sharedId = ag.sharedRef?.sharedId || ag.id;
+        appendFromDir(
+          agStickersDir,
+          'shared',
+          (file) =>
+            `/assets/stickers/shared/agent/${encodeURIComponent(sharedId)}/${encodeURIComponent(file)}`,
+          `stk-shared-${sharedId}`
+        );
+      }
+
+      const vaultStickersDir = resolveSharedVaultStickersDir(camp, projectDir);
+      if (vaultStickersDir && !visitedSharedDirs.has(vaultStickersDir)) {
+        appendFromDir(
+          vaultStickersDir,
+          'shared',
+          (file) => `/assets/stickers/shared/vault/${encodeURIComponent(file)}`,
+          'stk-shared-vault'
+        );
       }
     }
 
+    // 3. Built-in default stickers
     if (fs.existsSync(this.builtinStickersDir)) {
       for (const file of fs.readdirSync(this.builtinStickersDir).sort()) {
         const ext = path.extname(file).toLowerCase();
         if (!IMAGE_EXTS.has(ext) || file.startsWith('.')) continue;
         const stem = file.replace(/\.[^.]+$/, '');
+        const label = BUILTIN_LABEL_MAP[stem] || stem;
+        if (seenNames.has(label.trim().toLowerCase())) continue;
+        seenNames.add(label.trim().toLowerCase());
         out.push({
           id: `stk-builtin-${file}`,
-          name: BUILTIN_LABEL_MAP[stem] || stem,
+          name: label,
           url: `/assets/stickers/builtin/${encodeURIComponent(file)}`,
           caption:
             BUILTIN_CAPTION_MAP[stem] ||
@@ -111,6 +190,44 @@ export class StickerService {
       }
     }
     return out;
+  }
+
+  resolveSharedStickerFilePath(store: ProjectStore, relAfterShared: string): string | undefined {
+    const clean = decodeURIComponent(relAfterShared || '').replace(/\.\./g, '');
+    const camp = loadCampaignBestEffort(store);
+    const projectDir =
+      typeof (store as unknown as { getProjectDir?: unknown }).getProjectDir === 'function'
+        ? store.getProjectDir()
+        : store.projectDir;
+
+    if (clean.startsWith('vault/')) {
+      const fname = path.basename(clean.slice('vault/'.length));
+      if (!fname) return undefined;
+      const vaultStickersDir = resolveSharedVaultStickersDir(camp, projectDir);
+      if (!vaultStickersDir) return undefined;
+      const candidate = path.join(vaultStickersDir, fname);
+      return fs.existsSync(candidate) && fs.statSync(candidate).isFile() ? candidate : undefined;
+    }
+
+    if (clean.startsWith('agent/')) {
+      const rest = clean.slice('agent/'.length);
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx <= 0) return undefined;
+      const sharedId = rest.slice(0, slashIdx);
+      const fname = path.basename(rest.slice(slashIdx + 1));
+      if (!sharedId || !fname) return undefined;
+
+      const matchingAgent = camp?.agents.find((a) => a.sharedRef?.sharedId === sharedId);
+      const vaultDir = resolveSharedAgentsVaultDir(camp, matchingAgent?.sharedRef?.vaultDir, projectDir);
+      try {
+        const candidate = path.join(getSharedAgentDir(vaultDir, sharedId), 'stickers', fname);
+        return fs.existsSync(candidate) && fs.statSync(candidate).isFile() ? candidate : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    return undefined;
   }
 
   resolveStickerVision(
@@ -126,6 +243,11 @@ export class StickerService {
       const fname = decodeURIComponent(sticker.url.slice('/assets/stickers/project/'.length));
       const candidate = path.join(store.getStickersDir(), path.basename(fname));
       if (fs.existsSync(candidate)) filePath = candidate;
+    } else if (sticker.url.startsWith('/assets/stickers/shared/')) {
+      filePath = this.resolveSharedStickerFilePath(
+        store,
+        sticker.url.slice('/assets/stickers/shared/'.length)
+      );
     } else if (sticker.url.startsWith('/assets/stickers/builtin/')) {
       const fname = decodeURIComponent(sticker.url.slice('/assets/stickers/builtin/'.length));
       const candidate = path.join(this.builtinStickersDir, path.basename(fname));

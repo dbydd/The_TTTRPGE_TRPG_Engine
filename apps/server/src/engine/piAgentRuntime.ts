@@ -110,7 +110,7 @@ export interface StickerCatalogEntry {
   name: string;
   url: string;
   caption?: string;
-  source: 'project' | 'builtin';
+  source: 'project' | 'shared' | 'builtin';
 }
 
 export interface AttachedStickerVision {

@@ -251,6 +251,136 @@ export function syncSharedWorkspaceIntoProject(
   }
 }
 
+const STICKER_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']);
+
+export function resolveSharedVaultStickersDir(
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): string | null {
+  const hasConfiguredVault = Boolean(
+    camp?.modelConfig?.sharedAgentsDir?.trim() || process.env.TTTRPGE_SHARED_AGENTS_DIR?.trim()
+  );
+  const vaultDir = resolveSharedAgentsVaultDir(camp, undefined, projectDir);
+  const dir = path.join(vaultDir, 'stickers');
+  if (!hasConfiguredVault && !fs.existsSync(dir)) return null;
+  return dir;
+}
+
+export function resolveAgentSharedStickersDir(
+  projectDir: string,
+  camp: Pick<CampaignSnapshot, 'modelConfig'> | null | undefined,
+  agent: Pick<PiAgentProfile, 'sharedRef'>
+): string | null {
+  const ref = agent.sharedRef;
+  if (!ref?.sharedId || ref.syncStickers === false) return null;
+  try {
+    const vaultDir = resolveSharedAgentsVaultDir(camp, ref.vaultDir, projectDir);
+    return path.join(getSharedAgentDir(vaultDir, ref.sharedId), 'stickers');
+  } catch {
+    return null;
+  }
+}
+
+export function listStickerFilesInDir(stickersDir: string): string[] {
+  if (!stickersDir || !fs.existsSync(stickersDir)) return [];
+  try {
+    return fs
+      .readdirSync(stickersDir)
+      .filter((file) => {
+        if (file.startsWith('.')) return false;
+        const ext = path.extname(file).toLowerCase();
+        return STICKER_IMAGE_EXTS.has(ext);
+      })
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+function readStickerCaptionsMap(stickersDir: string): Record<string, string> {
+  const captionFile = path.join(stickersDir, 'captions.json');
+  const parsed = readJsonSafe<Record<string, unknown>>(captionFile);
+  if (!parsed || typeof parsed !== 'object') return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === 'string' && v.trim()) out[k] = v;
+  }
+  return out;
+}
+
+function writeMergedStickerCaptions(stickersDir: string, entries: Record<string, string>): void {
+  if (Object.keys(entries).length === 0) return;
+  fs.mkdirSync(stickersDir, { recursive: true });
+  const current = readStickerCaptionsMap(stickersDir);
+  const merged = { ...current, ...entries };
+  fs.writeFileSync(
+    path.join(stickersDir, 'captions.json'),
+    `${JSON.stringify(merged, null, 2)}\n`,
+    'utf8'
+  );
+}
+
+export function copyStickerFilesBestEffort(
+  srcDir: string,
+  dstDir: string,
+  fileFilter?: (fileName: string, caption?: string) => boolean
+): number {
+  if (!srcDir || !dstDir || !fs.existsSync(srcDir)) return 0;
+  const files = listStickerFilesInDir(srcDir);
+  if (files.length === 0) return 0;
+  const srcCaptions = readStickerCaptionsMap(srcDir);
+  const captionsToCopy: Record<string, string> = {};
+  let copied = 0;
+
+  for (const file of files) {
+    const stem = file.replace(/\.[^.]+$/, '');
+    const caption = srcCaptions[file] || srcCaptions[stem];
+    if (fileFilter && !fileFilter(file, caption)) continue;
+    fs.mkdirSync(dstDir, { recursive: true });
+    const srcAbs = path.join(srcDir, file);
+    const dstAbs = path.join(dstDir, file);
+    try {
+      fs.copyFileSync(srcAbs, dstAbs);
+      copied += 1;
+      if (srcCaptions[file]) captionsToCopy[file] = srcCaptions[file];
+      if (srcCaptions[stem]) captionsToCopy[stem] = srcCaptions[stem];
+    } catch {
+      // ignore individual copy errors
+    }
+  }
+  if (copied > 0) {
+    writeMergedStickerCaptions(dstDir, captionsToCopy);
+  }
+  return copied;
+}
+
+function doesStickerBelongToAgent(
+  fileName: string,
+  caption: string | undefined,
+  agent: Pick<PiAgentProfile, 'id' | 'name' | 'sharedRef'>,
+  sharedId: string
+): boolean {
+  const stem = fileName.replace(/\.[^.]+$/, '');
+  const prefixes = [agent.name, agent.id, sharedId]
+    .map((s) => (s || '').trim())
+    .filter((s) => s.length >= 2);
+  for (const p of prefixes) {
+    if (
+      stem.startsWith(`${p}-`) ||
+      stem.startsWith(`${p}_`) ||
+      stem.toLowerCase().startsWith(`${p.toLowerCase()}-`) ||
+      stem.toLowerCase().startsWith(`${p.toLowerCase()}_`) ||
+      stem === p
+    ) {
+      return true;
+    }
+  }
+  if (caption && agent.name?.trim() && caption.includes(`${agent.name.trim()}专属`)) {
+    return true;
+  }
+  return false;
+}
+
 export interface ResolvedAgentPiSessionDir {
   sessionDir: string;
   isShared: boolean;
@@ -768,6 +898,7 @@ export async function publishAgentToSharedVault(params: {
   summary: SharedAgentSummary;
   sharedRef?: SharedAgentRef;
   copiedSessionFiles: number;
+  copiedStickerFiles: number;
   hindsightMigration?: {
     sourceBankId: string;
     targetBankId: string;
@@ -847,6 +978,15 @@ export async function publishAgentToSharedVault(params: {
   for (const wf of wsFilesToWrite) {
     writeSafeRelativeFile(sharedWsDir, wf.path, wf.content);
   }
+
+  // Sync agent-specific stickers into `<sharedDir>/stickers/`
+  const sharedStickersDir = path.join(sharedDir, 'stickers');
+  const localStickersDir = path.join(projectDir, 'stickers');
+  const copiedStickerFiles = copyStickerFilesBestEffort(
+    localStickersDir,
+    sharedStickersDir,
+    (fileName, caption) => doesStickerBelongToAgent(fileName, caption, agent, sharedId)
+  );
 
   // Persist Pi `.pi-sessions/` JSONL history directly inside `<sharedDir>/.pi-sessions/`
   const sharedSessionsDir = path.join(sharedDir, '.pi-sessions');
@@ -930,6 +1070,7 @@ export async function publishAgentToSharedVault(params: {
       syncAgentsMd: true,
       syncMemoryBank: true,
       syncSession: params.syncSession !== false,
+      syncStickers: true,
       syncWorkspace: params.syncWorkspace !== false,
       syncProfile: false,
     };
@@ -944,6 +1085,7 @@ export async function publishAgentToSharedVault(params: {
     summary,
     sharedRef,
     copiedSessionFiles,
+    copiedStickerFiles,
     hindsightMigration,
   };
 }
@@ -954,6 +1096,7 @@ function buildSharedAgentSummary(
 ): SharedAgentSummary {
   const wsFiles = walkTextFiles(path.join(sharedDir, 'workspace'), '');
   const sessionFiles = listPiSessionJsonlFiles(path.join(sharedDir, '.pi-sessions'));
+  const stickerFiles = listStickerFilesInDir(path.join(sharedDir, 'stickers'));
   const archive = readJsonSafe<{
     memory?: { hindsightMemories?: unknown[]; sessionHighlights?: unknown[] };
   }>(path.join(sharedDir, 'memory-archive.json'));
@@ -975,6 +1118,8 @@ function buildSharedAgentSummary(
     hasPuppetCard: Boolean(card.boundPuppetCard) || fs.existsSync(path.join(sharedDir, 'PUPPET.md')),
     hasPiSession: sessionFiles.length > 0,
     sessionFileCount: sessionFiles.length,
+    hasStickers: stickerFiles.length > 0,
+    stickerCount: stickerFiles.length,
     puppetName: card.boundPuppetCard?.name,
     workspaceFileCount: wsFiles.length,
     memoryEntryCount,
@@ -1110,17 +1255,22 @@ export async function mountSharedAgentIntoCampaign(params: {
             syncAgentsMd: true,
             syncMemoryBank: true,
             syncSession: true,
+            syncStickers: true,
             syncWorkspace: true,
             syncProfile: false,
           }
         : undefined,
   });
 
-  // For detached copy mode, clone the shared Pi `.pi-sessions/` JSONL history into the local player folder
+  // For detached copy mode, clone the shared Pi `.pi-sessions/` JSONL history and agent stickers into the local campaign
   if (mode === 'copy') {
     const sharedSessionsDir = path.join(sharedDir, '.pi-sessions');
     const localSessionsDir = path.join(projectDir, 'players', imported.agent.id, '.pi-sessions');
     copyPiSessionsBestEffort(sharedSessionsDir, localSessionsDir);
+
+    const sharedStickersDir = path.join(sharedDir, 'stickers');
+    const localStickersDir = path.join(projectDir, 'stickers');
+    copyStickerFilesBestEffort(sharedStickersDir, localStickersDir);
   }
 
   return { ...imported, vaultDir };

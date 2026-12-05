@@ -194,6 +194,8 @@ export interface SharedAgentRef {
   syncMemoryBank?: boolean;
   /** Persist & resume the agent's Pi `.pi-sessions/` JSONL tree directly inside the shared directory across campaigns (default true) */
   syncSession?: boolean;
+  /** Share agent's signature stickers under `<sharedDir>/stickers/` across campaigns (default true) */
+  syncStickers?: boolean;
   /** Mirror/sync shared workspace memory files under workspace/ (default true) */
   syncWorkspace?: boolean;
   /** Sync display profile metadata (bio/titleBadge/archetype/avatar) from shared card on load */
@@ -788,6 +790,8 @@ export interface SharedAgentSummary {
   hasPuppetCard: boolean;
   hasPiSession?: boolean;
   sessionFileCount?: number;
+  hasStickers?: boolean;
+  stickerCount?: number;
   puppetName?: string;
   workspaceFileCount: number;
   memoryEntryCount: number;

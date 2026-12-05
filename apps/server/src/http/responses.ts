@@ -35,13 +35,19 @@ export async function serveStaticFile(
   const activeStore = ctx.projects.getStore();
   const candidates = [
     rel.startsWith('stickers/project/')
-      ? path.join(activeStore.getStickersDir(), rel.slice('stickers/project/'.length))
+      ? path.join(activeStore.getStickersDir(), path.basename(rel.slice('stickers/project/'.length)))
       : '',
-    rel.startsWith('stickers/builtin/')
-      ? path.join(ctx.paths.builtinStickersDir, rel.slice('stickers/builtin/'.length))
+    rel.startsWith('stickers/shared/')
+      ? ctx.stickers.resolveSharedStickerFilePath(
+          activeStore,
+          rel.slice('stickers/shared/'.length)
+        ) || ''
+      : '',
+    rel.startsWith('stickers/builtin/') && ctx.paths?.builtinStickersDir
+      ? path.join(ctx.paths.builtinStickersDir, path.basename(rel.slice('stickers/builtin/'.length)))
       : '',
     path.join(activeStore.projectDir, 'assets', rel),
-    ctx.paths.webDistDir ? path.join(ctx.paths.webDistDir, 'assets', rel) : '',
+    ctx.paths?.webDistDir ? path.join(ctx.paths.webDistDir, 'assets', rel) : '',
   ].filter(Boolean);
 
   for (const filePath of candidates) {
