@@ -1,15 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { AcpSessionHub, runStdioMcpRelay } from './acp';
 import { initCampaignDirectory, ProjectManager } from './db/projectManager';
 import type { UserRole } from './types';
 import { PiPuppetHub } from './engine/piPuppetHub';
 import { PiSessionHub } from './engine/piSessionHub';
 import { CORS_HEADERS, jsonResponse, serveStaticFile, serveWebApp } from './http/responses';
+import { handleAcpRoutes } from './routes/acpRoutes';
 import { handleCampaignRoutes } from './routes/campaignRoutes';
 import { handleEntityRoutes } from './routes/entityRoutes';
 import { handleStageRoutes } from './routes/stageRoutes';
 import { handleTableRoutes } from './routes/tableRoutes';
+import { handleWorldBoxRoutes } from './routes/worldBoxRoutes';
 import { nowLabel, type ServerContext } from './services/context';
 import { createTurnQueue } from './services/turnQueue';
 import { CampaignDirectorService } from './services/campaignDirectorService';
@@ -21,7 +24,17 @@ import { RealtimeHub } from './services/realtimeHub';
 import { StageOrchestrator } from './services/stageOrchestrator';
 import { StickerService } from './services/stickerService';
 import { TableOrchestrator } from './services/tableOrchestrator';
+import { WorldBoxService } from './services/worldBoxService';
+import { isWorldBoxEnabled } from './worldbox/types';
 import { PROJECT_SPEC_TEXT } from './specDoc';
+
+// Hidden stdio-to-HTTP MCP relay subcommand for ACP agents in compiled single-binary CLI mode
+const acpRelayFlagIdx = Bun.argv.indexOf('--acp-mcp-relay');
+if (acpRelayFlagIdx >= 0) {
+  const relayTargetUrl = Bun.argv[acpRelayFlagIdx + 1] || '';
+  await runStdioMcpRelay(relayTargetUrl);
+  process.exit(0);
+}
 
 const { values: cli, positionals } = parseArgs({
   args: Bun.argv.slice(2),
@@ -180,14 +193,45 @@ const projects = new ProjectManager({
   projectDir: projectDirArg,
 });
 const stickers = new StickerService(BUILTIN_STICKERS_DIR);
+const acpHub = new AcpSessionHub();
+let actualServerPort = PORT;
+const getMcpUrlBase = () => `http://127.0.0.1:${actualServerPort}`;
+let realtime!: RealtimeHub;
+let piHub!: PiSessionHub;
+let projectWatcher!: ProjectWatcherService;
+
 const piPuppetHub = new PiPuppetHub({
   getStore: (projectId) => projects.getStore(projectId),
   loadCampaign: (projectId) => projects.getStore(projectId).load(),
+  onStageStream: (camp, ev) => realtime?.broadcastTextStream(camp, ev),
+  acpHub,
+  getMcpUrlBase,
 });
-const realtime = new RealtimeHub({ projects, piPuppetHub });
 
-let piHub!: PiSessionHub;
-let projectWatcher!: ProjectWatcherService;
+const worldBox: WorldBoxService | undefined = isWorldBoxEnabled()
+  ? new WorldBoxService({
+      resolveProjectDir: (projectId) => {
+        try {
+          return projects.getStore(projectId).getProjectDir();
+        } catch {
+          return null;
+        }
+      },
+      onWorldChanged: (projectId) => {
+        try {
+          projectWatcher?.suppressProject(projectId, 600);
+          const store = projects.getStore(projectId);
+          if (store.exists()) {
+            realtime?.broadcastCampaign(store.load());
+          }
+        } catch {
+          // ignore if store not ready
+        }
+      },
+    })
+  : undefined;
+
+realtime = new RealtimeHub({ projects, piPuppetHub, worldBox });
 const campaignDirector = new CampaignDirectorService({
   projects,
   realtime,
@@ -232,9 +276,15 @@ piHub = new PiSessionHub({
   onBeforeCheckpointRestore: (projectId, preserveAgentId) => {
     piHub.disposeProject(projectId, preserveAgentId);
     piPuppetHub.disposeProject(projectId);
+    try {
+      void acpHub.resetProjectSessions(projectId, projects.getStore(projectId).getProjectDir());
+    } catch {
+      void acpHub.disposeProject(projectId);
+    }
   },
   onAfterCheckpointRestore: (projectId, restored) => {
     campaignDirector.rehydrateProject(projectId, restored);
+    worldBox?.onProjectCheckpointRestored(projectId);
   },
   onAgentTraceEvent: (projectId, agentId, event) =>
     realtime.broadcastAgentTrace(projectId, agentId, event),
@@ -250,6 +300,12 @@ piHub = new PiSessionHub({
   broadcastWidgetEvent: (event) => {
     realtime.broadcastWidgetEvent(event);
   },
+  broadcastTextStream: (camp, event) => {
+    realtime.broadcastTextStream(camp, event);
+  },
+  worldBox,
+  acpHub,
+  getMcpUrlBase,
 });
 realtime.setTelemetryOverrideProvider((projectId, agentId) =>
   piHub.getAgentLiveTelemetryOverride(projectId, agentId)
@@ -260,6 +316,8 @@ projectWatcher = new ProjectWatcherService({
   realtime,
   piHub,
   piPuppetHub,
+  acpHub,
+  worldBox,
 });
 projectWatcher.watchProject(projects.getActiveProjectId());
 campaignDirector.rehydrateProject(projects.getActiveProjectId());
@@ -321,6 +379,9 @@ const ctx: ServerContext = {
   modelCatalog,
   piObservatory,
   turns,
+  worldBox,
+  acpHub,
+  getMcpUrlBase,
   paths: {
     repoRoot: REPO_ROOT,
     builtinStickersDir: BUILTIN_STICKERS_DIR,
@@ -329,10 +390,12 @@ const ctx: ServerContext = {
 };
 
 const routeHandlers = [
+  handleAcpRoutes,
   handleCampaignRoutes,
   handleStageRoutes,
   handleTableRoutes,
   handleEntityRoutes,
+  handleWorldBoxRoutes,
 ];
 
 const server = Bun.serve<{ role: UserRole }>({
@@ -381,6 +444,9 @@ const server = Bun.serve<{ role: UserRole }>({
     const url = new URL(req.url);
     const { pathname } = url;
 
+    if (pathname.startsWith('/api/mcp/acp/')) {
+      return acpHub.getMcpRegistry().handleRequest(req);
+    }
     if (req.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -410,6 +476,8 @@ const server = Bun.serve<{ role: UserRole }>({
     return jsonResponse({ error: 'Not Found' }, 404);
   },
 });
+
+actualServerPort = server.port ?? PORT;
 
 console.log(`TTTRPGE Engine Server running at http://127.0.0.1:${server.port}`);
 console.log(`  Campaign Dir : ${projects.getStore().projectDir}`);

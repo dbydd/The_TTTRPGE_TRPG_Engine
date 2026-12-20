@@ -6,7 +6,7 @@ import {
   type AppearanceRepository,
 } from '../models/appearanceRepository';
 import type { AppModelState } from '../models/appStore';
-import type { MobileTabId } from '../types/trpg';
+import type { MobileTabId, UserRole } from '../types/trpg';
 
 export type LayoutMode = 'desktop' | 'portrait';
 
@@ -111,6 +111,7 @@ export interface AppearanceViewModelDeps {
   viewport?: ViewportProbe;
   appStore: ObservableStore<AppModelState>;
   setMobileTab: (tab: MobileTabId) => void;
+  setUserRole?: (role: UserRole) => void;
   vibrate?: (ms: number) => void;
 }
 
@@ -140,6 +141,17 @@ export function createAppearanceViewModel(deps: AppearanceViewModelDeps): Appear
     tabDirection: 0,
   });
 
+  const enforcePurePlLock = (prefs: AppearancePreferences) => {
+    if (!prefs.purePlLock) return;
+    if (deps.appStore.getState().userRole === 'human_kp') {
+      if (deps.setUserRole) {
+        deps.setUserRole('human_pl');
+      } else {
+        deps.appStore.setState({ userRole: 'human_pl' });
+      }
+    }
+  };
+
   const applyPrefs = (prefs: AppearancePreferences, loaded = true) => {
     const { systemReducedMotion } = store.getState();
     store.setState({
@@ -147,6 +159,7 @@ export function createAppearanceViewModel(deps: AppearanceViewModelDeps): Appear
       loaded,
       effectiveMotion: resolveEffectiveMotion(prefs, systemReducedMotion),
     });
+    enforcePurePlLock(prefs);
   };
 
   const syncViewport = () => {

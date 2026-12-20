@@ -2,19 +2,20 @@ import type { ObservableStore } from '../mvvm/observableStore';
 import type { AppModelState } from '../models/appStore';
 import type { CampaignRepository } from '../models/campaignRepository';
 import type { TableViewModel } from './tableViewModel';
-import type {
-  CanvasTabId,
-  MapBoardData,
-  MapPin,
-  MapPinIcon,
-  MapTextLabel,
-  MapZone,
-  PuppetCard,
-  QuestCard,
-  RuleClause,
-  SandboxWidgetSpec,
-  WidgetEventTarget,
-  WidgetTemplateMeta,
+import {
+  WORLD_BOX_TAB_ID,
+  type CanvasTabId,
+  type MapBoardData,
+  type MapPin,
+  type MapPinIcon,
+  type MapTextLabel,
+  type MapZone,
+  type PuppetCard,
+  type QuestCard,
+  type RuleClause,
+  type SandboxWidgetSpec,
+  type WidgetEventTarget,
+  type WidgetTemplateMeta,
 } from '../types/trpg';
 
 export interface WidgetEventPayload {
@@ -26,6 +27,7 @@ export interface WidgetEventPayload {
 }
 
 export interface CanvasViewState {
+  hasWorldBox: boolean;
   selectedZone: MapZone | undefined;
   mapBoard: MapBoardData;
   allMapTags: string[];
@@ -131,6 +133,7 @@ export function deriveCanvasViewState(
   });
 
   return {
+    hasWorldBox: Boolean(state.campaign?.worldBox),
     selectedZone,
     mapBoard,
     allMapTags,
@@ -204,6 +207,18 @@ export interface CanvasViewModel {
   selectWidget: (widgetId: string) => Promise<void>;
   cycleWidget: () => Promise<void>;
   loadWidgetTemplates: () => Promise<WidgetTemplateMeta[]>;
+  saveWidgetTemplate: (payload: {
+    widgetId?: string;
+    id?: string;
+    title?: string;
+    description?: string;
+    html?: string;
+  }) => Promise<WidgetTemplateMeta>;
+  deleteWidgetTemplate: (templateId: string) => Promise<void>;
+  healWidget: (
+    widgetId: string,
+    payload: { error: string; stack?: string; line?: number }
+  ) => Promise<boolean>;
   installWidgetTemplate: (
     templateId: string,
     options?: { widgetId?: string; title?: string; duplicate?: boolean }
@@ -236,6 +251,9 @@ export function createCanvasViewModel(
   tableVM: Pick<TableViewModel, 'sendMessage'>
 ): CanvasViewModel {
   const setActiveTab = (tab: CanvasTabId): void => {
+    if (tab === WORLD_BOX_TAB_ID && !store.getState().campaign?.worldBox) {
+      return;
+    }
     store.setState({ canvasTab: tab });
   };
 
@@ -387,6 +405,22 @@ export function createCanvasViewModel(
     return list;
   };
 
+  const saveWidgetTemplate: CanvasViewModel['saveWidgetTemplate'] = async (payload) => {
+    const res = await repo.saveWidgetTemplate(payload);
+    store.setState({ widgetTemplates: res.templates || [] });
+    return res.template;
+  };
+
+  const deleteWidgetTemplate: CanvasViewModel['deleteWidgetTemplate'] = async (templateId) => {
+    const res = await repo.deleteWidgetTemplate(templateId);
+    store.setState({ widgetTemplates: res.templates || [] });
+  };
+
+  const healWidget: CanvasViewModel['healWidget'] = async (widgetId, payload) => {
+    const res = await repo.healWidget(widgetId, payload);
+    return Boolean(res.queued);
+  };
+
   const installWidgetTemplate: CanvasViewModel['installWidgetTemplate'] = async (
     templateId,
     options
@@ -483,6 +517,9 @@ export function createCanvasViewModel(
     selectWidget,
     cycleWidget,
     loadWidgetTemplates,
+    saveWidgetTemplate,
+    deleteWidgetTemplate,
+    healWidget,
     installWidgetTemplate,
     createWidget,
     updateWidget,

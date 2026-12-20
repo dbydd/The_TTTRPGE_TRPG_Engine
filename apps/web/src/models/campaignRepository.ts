@@ -4,6 +4,7 @@ import type {
   CampaignSnapshot,
   CheckpointInfo,
   CustomProviderProbe,
+  LiveTextStreamEvent,
   MobileTabId,
   StorageSummary,
   UserRole,
@@ -39,7 +40,8 @@ export interface CampaignRepository extends TrpgApiClient {
     onSync: (event: RealtimeSyncEvent) => void,
     onAgentTrace?: (payload: AgentTraceWsPayload) => void,
     onWidgetEvent?: (event: WidgetHostDispatchEvent) => void,
-    onStatus?: (status: RealtimeStatus) => void
+    onStatus?: (status: RealtimeStatus) => void,
+    onTextStream?: (event: LiveTextStreamEvent, projectId?: string) => void
   ) => () => void;
 }
 
@@ -77,7 +79,8 @@ export const httpCampaignRepository: CampaignRepository = {
     onSync: (event: RealtimeSyncEvent) => void,
     onAgentTrace?: (payload: AgentTraceWsPayload) => void,
     onWidgetEvent?: (event: WidgetHostDispatchEvent) => void,
-    onStatus?: (status: RealtimeStatus) => void
+    onStatus?: (status: RealtimeStatus) => void,
+    onTextStream?: (event: LiveTextStreamEvent, projectId?: string) => void
   ): () => void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
       return () => {};
@@ -169,7 +172,7 @@ export const httpCampaignRepository: CampaignRepository = {
             type?: string;
             projectId?: string;
             agentId?: string;
-            event?: AgentLiveTraceEvent | WidgetHostDispatchEvent;
+            event?: AgentLiveTraceEvent | WidgetHostDispatchEvent | LiveTextStreamEvent;
             campaign?: CampaignSnapshot;
             checkpoints?: CheckpointInfo[];
             storage?: StorageSummary;
@@ -190,6 +193,8 @@ export const httpCampaignRepository: CampaignRepository = {
             });
           } else if (msg.type === 'widget_event' && msg.event) {
             onWidgetEvent?.(msg.event as WidgetHostDispatchEvent);
+          } else if (msg.type === 'text_stream' && msg.event) {
+            onTextStream?.(msg.event as LiveTextStreamEvent, msg.projectId);
           }
         } catch {
           // ignore malformed frame

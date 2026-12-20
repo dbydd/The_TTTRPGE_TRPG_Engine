@@ -1311,18 +1311,33 @@ export async function importAgentBundleIntoCampaign(params: {
     if (camp.puppets.some((p) => p.id === puppetId)) {
       puppetId = `${puppetId}-${Date.now().toString(36).slice(-4)}`;
     }
+    const isPuppetAcp = camp.modelConfig.puppetRunMode === 'acp';
     createdPuppet = {
       ...structuredClone(pCard),
       id: puppetId,
       ownerPlayerId: agentId,
       ownerDisplayName: bundle.agent.name,
-      modelLabel: `Live · ${camp.modelConfig.puppetModel}`,
+      modelLabel: isPuppetAcp
+        ? `ACP · ${camp.modelConfig.puppetAcpModel || camp.modelConfig.puppetAcpCommand || camp.modelConfig.acpCommand || 'omp'}`
+        : `Live · ${camp.modelConfig.puppetModel}`,
       llmConfig: {
         liveEnabled: camp.modelConfig.puppetLiveEnabled,
+        ...(camp.modelConfig.puppetRunMode ? { runMode: camp.modelConfig.puppetRunMode } : {}),
+        ...(isPuppetAcp && camp.modelConfig.puppetAcpCommand
+          ? { acpCommand: camp.modelConfig.puppetAcpCommand }
+          : {}),
+        ...(isPuppetAcp && camp.modelConfig.puppetAcpArgs
+          ? { acpArgs: [...camp.modelConfig.puppetAcpArgs] }
+          : {}),
+        ...(isPuppetAcp && camp.modelConfig.puppetAcpModeId
+          ? { acpModeId: camp.modelConfig.puppetAcpModeId }
+          : {}),
         ...(camp.modelConfig.puppetApi ? { api: camp.modelConfig.puppetApi } : {}),
         baseUrl: camp.modelConfig.puppetBaseUrl,
         apiKey: camp.modelConfig.puppetApiKey,
-        model: pCard.llmConfig?.model || camp.modelConfig.puppetModel,
+        model: isPuppetAcp
+          ? camp.modelConfig.puppetAcpModel || ''
+          : pCard.llmConfig?.model || camp.modelConfig.puppetModel,
         temperature: pCard.llmConfig?.temperature ?? 0.8,
       },
     };
@@ -1335,6 +1350,14 @@ export async function importAgentBundleIntoCampaign(params: {
     }
   }
 
+  const importedAgentMode =
+    camp.modelConfig.agentMode === 'acp_live'
+      ? 'acp_live'
+      : camp.modelConfig.agentMode === 'demo'
+        ? 'demo'
+        : camp.modelConfig.agentMode === 'magpie_live'
+          ? 'openai_live'
+          : 'pi_cli_live';
   const newAgent: PiAgentProfile = {
     id: agentId,
     name: bundle.agent.name.trim(),
@@ -1347,13 +1370,28 @@ export async function importAgentBundleIntoCampaign(params: {
     boundPuppetId: boundPuppet?.id || '',
     boundPuppetName: boundPuppet?.name || '未绑定',
     archetype: bundle.agent.archetype || '桌边玩家',
-    model: `Live · ${camp.modelConfig.agentModel}`,
+    model:
+      importedAgentMode === 'acp_live'
+        ? `acp_live · ${camp.modelConfig.acpModel || camp.modelConfig.acpCommand || 'omp'}`
+        : `Live · ${camp.modelConfig.agentModel}`,
     llmConfig: {
-      mode: camp.modelConfig.agentMode === 'demo' ? 'demo' : 'pi_cli_live',
+      mode: importedAgentMode,
+      ...(importedAgentMode === 'acp_live' && camp.modelConfig.acpCommand
+        ? { acpCommand: camp.modelConfig.acpCommand }
+        : {}),
+      ...(importedAgentMode === 'acp_live' && camp.modelConfig.acpArgs
+        ? { acpArgs: [...camp.modelConfig.acpArgs] }
+        : {}),
+      ...(importedAgentMode === 'acp_live' && camp.modelConfig.acpModeId
+        ? { acpModeId: camp.modelConfig.acpModeId }
+        : {}),
       ...(camp.modelConfig.agentApi ? { api: camp.modelConfig.agentApi } : {}),
       baseUrl: camp.modelConfig.agentBaseUrl,
       apiKey: camp.modelConfig.agentApiKey,
-      model: camp.modelConfig.agentModel,
+      model:
+        importedAgentMode === 'acp_live'
+          ? camp.modelConfig.acpModel || ''
+          : camp.modelConfig.agentModel,
       temperature: 0.78,
     },
     allowSelfEdit: Boolean(bundle.agent.allowSelfEdit),

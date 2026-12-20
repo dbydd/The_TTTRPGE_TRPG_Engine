@@ -1,10 +1,12 @@
 import { createObservableStore, type ObservableStore } from '../mvvm/observableStore';
+import { WORLD_BOX_TAB_ID } from '../types/trpg';
 import type {
   AgentLiveTraceEvent,
   AgentLiveTraceState,
   CampaignSnapshot,
   CanvasTabId,
   CheckpointInfo,
+  LiveTextStreamEvent,
   MobileTabId,
   PiAgentProfile,
   PuppetControlMode,
@@ -67,7 +69,10 @@ export interface AppModelState {
   assetsOpen: boolean;
   exportOpen: boolean;
   rosterOpen: boolean;
+  quickStartOpen: boolean;
   agentLiveTraces: Record<string, AgentLiveTraceState>;
+  activeStageStreams: Record<string, LiveTextStreamEvent>;
+  activeTableStreams: Record<string, LiveTextStreamEvent>;
   widgetTemplates: WidgetTemplateMeta[];
   lastWidgetDispatchEvent: WidgetHostDispatchEvent | null;
 }
@@ -289,7 +294,10 @@ export function createDefaultAppState(initial?: Partial<AppModelState>): AppMode
     assetsOpen: false,
     exportOpen: false,
     rosterOpen: false,
+    quickStartOpen: false,
     agentLiveTraces: {},
+    activeStageStreams: {},
+    activeTableStreams: {},
     widgetTemplates: [],
     lastWidgetDispatchEvent: null,
     ...initial,
@@ -418,6 +426,118 @@ export function dismissStageEntryHighlight(
   });
 }
 
+const STREAM_STALE_MS = 90_000;
+
+function isStreamStale(ev: LiveTextStreamEvent, nowMs: number): boolean {
+  if (!ev.timestamp) return false;
+  const parsed = Date.parse(ev.timestamp);
+  if (!Number.isFinite(parsed)) return false;
+  return nowMs - parsed > STREAM_STALE_MS;
+}
+
+function pruneResolvedStreams(
+  prev: AppModelState,
+  nextCampaign: CampaignSnapshot,
+  projectChanged: boolean
+): {
+  activeStageStreams: Record<string, LiveTextStreamEvent>;
+  activeTableStreams: Record<string, LiveTextStreamEvent>;
+} {
+  if (projectChanged) {
+    return { activeStageStreams: {}, activeTableStreams: {} };
+  }
+  const nowMs = Date.now();
+  const prevStageIds = new Set((prev.campaign?.stageEntries ?? []).map((e) => e.id));
+  const newStageEntries = nextCampaign.stageEntries.filter((e) => !prevStageIds.has(e.id));
+
+  let stageChanged = false;
+  const nextStageStreams: Record<string, LiveTextStreamEvent> = {};
+  for (const [id, ev] of Object.entries(prev.activeStageStreams)) {
+    const matchedNew = newStageEntries.some(
+      (entry) => entry.id === id || entry.speakerId === ev.speakerId
+    );
+    if (ev.done || matchedNew || isStreamStale(ev, nowMs)) {
+      stageChanged = true;
+      continue;
+    }
+    nextStageStreams[id] = ev;
+  }
+
+  const prevTableIds = new Set(
+    (prev.campaign?.tableMessages ?? [])
+      .map((m) => m.id)
+      .filter((id) => !isOptimisticMessageId(id))
+  );
+  const newTableMessages = nextCampaign.tableMessages.filter(
+    (m) => !isOptimisticMessageId(m.id) && !prevTableIds.has(m.id)
+  );
+
+  let tableChanged = false;
+  const nextTableStreams: Record<string, LiveTextStreamEvent> = {};
+  for (const [id, ev] of Object.entries(prev.activeTableStreams)) {
+    const streamCh = ev.channelId || 'main';
+    const matchedNew = newTableMessages.some(
+      (msg) => msg.id === id || (msg.channel === streamCh && msg.authorId === ev.speakerId)
+    );
+    if (ev.done || matchedNew || isStreamStale(ev, nowMs)) {
+      tableChanged = true;
+      continue;
+    }
+    nextTableStreams[id] = ev;
+  }
+
+  return {
+    activeStageStreams: stageChanged ? nextStageStreams : prev.activeStageStreams,
+    activeTableStreams: tableChanged ? nextTableStreams : prev.activeTableStreams,
+  };
+}
+
+export function applyLiveTextStreamEvent(
+  store: ObservableStore<AppModelState>,
+  event: LiveTextStreamEvent,
+  projectId?: string
+): void {
+  if (!event || !event.streamId) return;
+  store.setState((prev) => {
+    if (projectId && prev.campaign && prev.campaign.id !== projectId) {
+      return prev;
+    }
+    const isStage = event.streamType === 'stage';
+    const currentMap = isStage ? prev.activeStageStreams : prev.activeTableStreams;
+
+    if (event.done) {
+      if (!(event.streamId in currentMap)) return prev;
+      const nextMap = { ...currentMap };
+      delete nextMap[event.streamId];
+      return isStage
+        ? { ...prev, activeStageStreams: nextMap }
+        : { ...prev, activeTableStreams: nextMap };
+    }
+
+    const existing = currentMap[event.streamId];
+    const resolvedText =
+      event.fullText !== undefined && event.fullText !== ''
+        ? event.fullText
+        : event.delta
+          ? `${existing?.fullText ?? ''}${event.delta}`
+          : existing?.fullText ?? '';
+
+    const merged: LiveTextStreamEvent = {
+      ...existing,
+      ...event,
+      fullText: resolvedText,
+    };
+
+    const nextMap = {
+      ...currentMap,
+      [event.streamId]: merged,
+    };
+    return isStage
+      ? { ...prev, activeStageStreams: nextMap }
+      : { ...prev, activeTableStreams: nextMap };
+  });
+}
+
 export function applyServerPayload(
   store: ObservableStore<AppModelState>,
   payload: CampaignPayload,
@@ -436,15 +556,19 @@ export function applyServerPayload(
       prev.campaign !== null && prev.campaign.id !== payload.campaign.id;
 
     const nextWidgets = payload.campaign.widgets ?? [];
+    const hasWorldBox = Boolean(payload.campaign.worldBox);
     const nextCanvasTab =
-      payload.campaign.activeWidgetId &&
-      nextWidgets.some((w) => w.id === payload.campaign.activeWidgetId)
-        ? payload.campaign.activeWidgetId
-        : prev.canvasTab && nextWidgets.some((w) => w.id === prev.canvasTab)
-          ? prev.canvasTab
-          : nextWidgets[0]?.id || '';
+      !projectChanged && hasWorldBox && prev.canvasTab === WORLD_BOX_TAB_ID
+        ? WORLD_BOX_TAB_ID
+        : payload.campaign.activeWidgetId &&
+          nextWidgets.some((w) => w.id === payload.campaign.activeWidgetId)
+          ? payload.campaign.activeWidgetId
+          : prev.canvasTab && nextWidgets.some((w) => w.id === prev.canvasTab)
+            ? prev.canvasTab
+            : nextWidgets[0]?.id || '';
 
     const shouldResetBaseline = Boolean(options?.resetRoundBaseline);
+    const prunedStreams = pruneResolvedStreams(prev, payload.campaign, projectChanged);
 
     return {
       ...prev,
@@ -457,6 +581,8 @@ export function applyServerPayload(
       activeChannelId: nextActiveChannelId,
       canvasTab: nextCanvasTab,
       agentLiveTraces: projectChanged ? {} : prev.agentLiveTraces,
+      activeStageStreams: prunedStreams.activeStageStreams,
+      activeTableStreams: prunedStreams.activeTableStreams,
       ...(shouldResetBaseline
         ? {
             roundNewTableMessageIds: {},

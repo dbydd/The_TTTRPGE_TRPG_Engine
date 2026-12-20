@@ -7,14 +7,19 @@ const AGENT_MODE_LABEL: Record<string, string> = {
   demo: '跟随全局',
   openai_live: '在线',
   pi_cli_live: 'Pi CLI',
+  acp_live: 'ACP 智能体',
 };
 
 /** 人类可读的模型标签；未单独指定模型时显示「跟随默认」而不是空括号。 */
 function describeAgentModel(ag: PiAgentProfile): string {
   if (ag.kind === 'human_pl') return '人类直控';
   const rawMode = ag.llmConfig?.mode;
-  const mode = (rawMode && AGENT_MODE_LABEL[rawMode]) || rawMode || '未知';
   const model = ag.llmConfig?.model?.trim();
+  if (rawMode === 'acp_live') {
+    const cmd = ag.llmConfig?.acpCommand?.trim() || '全局 ACP';
+    return `ACP · ${cmd} (${model || '默认模型'})`;
+  }
+  const mode = (rawMode && AGENT_MODE_LABEL[rawMode]) || rawMode || '未知';
   if (model) return `${mode} · ${model}`;
   return rawMode === 'demo' ? '跟随全局设置' : `${mode} · 跟随默认模型`;
 }
@@ -414,7 +419,11 @@ export const CastRosterModal: React.FC<CastRosterModalProps> = ({
                         </div>
                         <div className="stage-speaker-meta">
                           归属：{p.ownerDisplayName} · 独立模型：
-                          {p.llmConfig.liveEnabled ? `Live · ${p.llmConfig.model}` : '离线占位'}
+                          {p.llmConfig.runMode === 'acp'
+                            ? `ACP · ${p.llmConfig.acpCommand?.trim() || '全局 ACP'} (${p.llmConfig.model || '默认模型'})`
+                            : p.llmConfig.liveEnabled
+                              ? `Live · ${p.llmConfig.model}`
+                              : '离线占位'}
                         </div>
                       </div>
                     </div>

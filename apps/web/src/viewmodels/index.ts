@@ -28,6 +28,12 @@ import { createStageViewModel, type StageViewModel } from './stageViewModel';
 import { createTableViewModel, type TableViewModel } from './tableViewModel';
 import { createWorkspaceViewModel, type WorkspaceViewModel } from './workspaceViewModel';
 import {
+  createWorldBoxViewModel,
+  type WorldBoxSection,
+  type WorldBoxState,
+  type WorldBoxViewModel,
+} from './worldBoxViewModel';
+import {
   createNoticeViewModel,
   describeModelSetupHint,
   type NoticeState,
@@ -52,6 +58,7 @@ export const agentWorkbenchVM: AgentWorkbenchViewModel = createAgentWorkbenchVie
   campaignRepo,
   managementVM
 );
+export const worldBoxVM: WorldBoxViewModel = createWorldBoxViewModel(appStore);
 
 // ---- Notice centre: transport failures, slow AI turns, realtime drops ----
 export const noticeVM: NoticeViewModel = createNoticeViewModel();
@@ -86,9 +93,9 @@ subscribeApiActivity(noticeVM.handleApiActivity);
       key: 'setup:model',
       tone: 'info',
       title: '还没接上真实模型',
-      detail: `${hint}可在设置里填入 OpenAI 兼容地址（如 OpenRouter 免费模型）。`,
+      detail: `${hint}可打开 30 秒快速配置向导接入 OpenRouter / 本地模型或 ACP 智能体。`,
       ttlMs: null,
-      action: { label: '去设置', run: () => workspaceVM.openSettings() },
+      action: { label: '30秒配置', run: () => workspaceVM.openQuickStart() },
     });
   });
 }
@@ -153,6 +160,13 @@ export function useAgentWorkbenchSelector<TSelected>(
   return useStoreSelector(agentWorkbenchVM.store, selector, isEqual);
 }
 
+export function useWorldBoxSelector<TSelected>(
+  selector: (state: WorldBoxState) => TSelected,
+  isEqual: (a: TSelected, b: TSelected) => boolean = shallowEqual
+): TSelected {
+  return useStoreSelector(worldBoxVM.store, selector, isEqual);
+}
+
 export const appearanceRepo = createLayeredAppearanceRepository(
   localAppearanceRepository,
   createHttpAppearanceRepository(undefined, getApiViewerRole)
@@ -161,6 +175,7 @@ export const appearanceVM: AppearanceViewModel = createAppearanceViewModel({
   repo: appearanceRepo,
   appStore,
   setMobileTab: workspaceVM.setMobileTab,
+  setUserRole: workspaceVM.setUserRole,
 });
 
 export function useAppearanceSelector<TSelected>(
@@ -200,6 +215,10 @@ export function useModelPickerViewModel(): ModelPickerViewModel {
 
 export function useAgentWorkbenchViewModel(): AgentWorkbenchViewModel {
   return agentWorkbenchVM;
+}
+
+export function useWorldBoxViewModel(): WorldBoxViewModel {
+  return worldBoxVM;
 }
 
 export {
@@ -276,6 +295,7 @@ export {
 export {
   createNoticeViewModel,
   describeApiRequest,
+  describeModelSetupHint,
   humanizeApiError,
   type ConnectionState,
   type Notice,
@@ -284,3 +304,11 @@ export {
   type NoticeViewModel,
 } from './noticeViewModel';
 export { IDLE_AI_ACTIVITY, deriveAiActivity, type AiActivitySummary } from './aiActivity';
+export { WORLD_BOX_TAB_ID } from '../types/trpg';
+export {
+  createWorldBoxViewModel,
+  type WorldBoxApiAdapter,
+  type WorldBoxSection,
+  type WorldBoxState,
+  type WorldBoxViewModel,
+} from './worldBoxViewModel';

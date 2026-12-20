@@ -45,6 +45,7 @@ import {
 import { formatTokensCompact, formatUsdCost } from './AgentTelemetryPopover';
 import { ModelPickerModal } from './ModelPickerModal';
 import type {
+  AcpProbeResponse,
   AgentContextFileItem,
   AgentLLMConfig,
   AgentTraceItem,
@@ -250,6 +251,11 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
 
   // Model & Protocol form state
   const [llm, setLlm] = useState<AgentLLMConfig>(agent.llmConfig);
+  const [agentAcpArgsText, setAgentAcpArgsText] = useState(
+    (agent.llmConfig.acpArgs || []).join(' ')
+  );
+  const [agentAcpProbing, setAgentAcpProbing] = useState(false);
+  const [agentAcpProbe, setAgentAcpProbe] = useState<AcpProbeResponse | null>(null);
 
   // Context & Workspace Explorer state
   const [selectedFilePath, setSelectedFilePath] = useState<string>('');
@@ -316,6 +322,8 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
   // Sync editable form drafts with latest agent snapshot
   useEffect(() => {
     setLlm(agent.llmConfig);
+    setAgentAcpArgsText((agent.llmConfig.acpArgs || []).join(' '));
+    setAgentAcpProbe(null);
     setCodemodeOverride(
       agent.codemodeEnabled === true ? 'on' : agent.codemodeEnabled === false ? 'off' : 'inherit'
     );
@@ -532,6 +540,36 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
     });
   };
 
+  const handleProbeAgentAcp = async () => {
+    const cmd = (llm.acpCommand || 'omp').trim();
+    if (!cmd) {
+      setToast({ text: '请先填写 ACP 启动命令（如 omp）', isError: true });
+      return;
+    }
+    const args = agentAcpArgsText
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setAgentAcpProbing(true);
+    setToast(null);
+    try {
+      const res = await managementVM.probeAcp({ command: cmd, args });
+      setAgentAcpProbe(res);
+      if (res.ok) {
+        const label = res.agentInfo?.title || res.agentInfo?.name || cmd;
+        setToast({
+          text: `已探测到 ACP：${label}${res.agentInfo?.version ? ` v${res.agentInfo.version}` : ''}（${res.models.length} 模型 / ${res.modes.length} 模式）`,
+        });
+      } else {
+        setToast({ text: `ACP 探测失败：${res.error || '未能完成握手'}`, isError: true });
+      }
+    } catch (err) {
+      setToast({ text: `ACP 探测异常：${String(err)}`, isError: true });
+    } finally {
+      setAgentAcpProbing(false);
+    }
+  };
+
   const handleSaveModelConfig = async () => {
     if (extraBodyError) {
       setToast({ text: extraBodyError, isError: true });
@@ -736,10 +774,18 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
               <div className="agent-wb-identity-meta">
                 <div
                   className="agent-wb-model-pill omp-mono"
-                  title={processInfo?.model || agent.llmConfig.model || agent.model}
+                  title={
+                    agent.llmConfig.mode === 'acp_live'
+                      ? `ACP · ${agent.llmConfig.acpCommand || '全局 ACP'} (${agent.llmConfig.model || '默认模型'})`
+                      : processInfo?.model || agent.llmConfig.model || agent.model
+                  }
                 >
                   <Cpu size={11} />
-                  <span>{processInfo?.model || agent.llmConfig.model || agent.model || 'demo'}</span>
+                  <span>
+                    {agent.llmConfig.mode === 'acp_live'
+                      ? `ACP · ${agent.llmConfig.acpCommand || '全局'} (${agent.llmConfig.model || '默认'})`
+                      : processInfo?.model || agent.llmConfig.model || agent.model || 'demo'}
+                  </span>
                 </div>
                 <div className="agent-wb-session-row">
                   <span
@@ -1445,39 +1491,209 @@ export const AgentWorkbenchModal: React.FC<AgentWorkbenchModalProps> = ({
                  ============================================================ */}
               {activeTab === 'model' && (
                 <>
+                  {/* Runtime Mode Switcher (Follow Global / LLM API / ACP / Pi CLI) */}
+                  <div className="s-section">
+                    <div className="s-section-head">
+                      <h4 className="s-section-title">运行模式（Agent Runtime Mode）</h4>
+                    </div>
+                    <div className="s-card">
+                      <div className="s-row">
+                        <div className="s-row-info">
+                          <div className="s-row-label">该成员的推理接入方式</div>
+                          <div className="s-row-desc">
+                            选择「ACP 智能体」可为本角色单独挂载外部 ACP CLI（留空则继承项目全局 ACP 命令）。
+                          </div>
+                        </div>
+                        <div className="s-row-ctrl">
+                          <SegmentedControl<AgentLLMConfig['mode']>
+                            value={llm.mode || 'demo'}
+                            onChange={(nextMode) => setLlm({ ...llm, mode: nextMode })}
+                            options={[
+                              { value: 'demo', label: '跟随全局' },
+                              { value: 'openai_live', label: 'LLM API' },
+                              { value: 'acp_live', label: 'ACP 智能体' },
+                              { value: 'pi_cli_live', label: 'Pi CLI' },
+                            ]}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Hero Current Model Card */}
                   <div className="agent-wb-model-hero">
                     <div className="agent-wb-model-hero-left">
                       <span className="agent-wb-hero-monogram">
-                        {deriveEndpointMonogram(llm.api, llm.baseUrl, llm.model)}
+                        {llm.mode === 'acp_live'
+                          ? 'AC'
+                          : deriveEndpointMonogram(llm.api, llm.baseUrl, llm.model)}
                       </span>
                       <div className="agent-wb-hero-info">
-                        <div className="agent-wb-hero-label">当前主推理模型 · Primary Model</div>
+                        <div className="agent-wb-hero-label">
+                          {llm.mode === 'acp_live'
+                            ? '当前 ACP 智能体 · Agent Client Protocol'
+                            : '当前主推理模型 · Primary Model'}
+                        </div>
                         <div className="agent-wb-hero-model omp-mono">
-                          {llm.model || '未选择模型'}
+                          {llm.mode === 'acp_live'
+                            ? llm.model || 'ACP 智能体默认模型'
+                            : llm.model || '未选择模型'}
                         </div>
                         <div className="agent-wb-hero-sub">
-                          <span
-                            className={`s-proto-pill is-${normalizeModelProtocol(llm.api)}`}
-                            title={PROTOCOL_LABELS[normalizeModelProtocol(llm.api)].full}
-                          >
-                            {protocolPillLabel(llm.api)}
-                          </span>
-                          <span className="omp-mono">{llm.baseUrl || '未配置端点'}</span>
+                          {llm.mode === 'acp_live' ? (
+                            <>
+                              <span className="s-proto-pill is-openai-responses">ACP</span>
+                              <span className="omp-mono">
+                                {llm.acpCommand?.trim()
+                                  ? `${llm.acpCommand} ${(llm.acpArgs || []).join(' ')}`.trim()
+                                  : '继承项目全局 ACP 命令'}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span
+                                className={`s-proto-pill is-${normalizeModelProtocol(llm.api)}`}
+                                title={PROTOCOL_LABELS[normalizeModelProtocol(llm.api)].full}
+                              >
+                                {protocolPillLabel(llm.api)}
+                              </span>
+                              <span className="omp-mono">{llm.baseUrl || '未配置端点'}</span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
                     <div className="agent-wb-model-hero-actions">
-                      <button
-                        type="button"
-                        className="omp-btn-primary"
-                        onClick={() => setPickerTarget('primary')}
-                      >
-                        <Sparkles size={14} />
-                        <span>选择模型</span>
-                      </button>
+                      {llm.mode === 'acp_live' ? (
+                        <button
+                          type="button"
+                          className="omp-btn-primary"
+                          disabled={agentAcpProbing}
+                          onClick={() => void handleProbeAgentAcp()}
+                        >
+                          <Terminal size={14} />
+                          <span>{agentAcpProbing ? '探测中…' : '探测 ACP'}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="omp-btn-primary"
+                          onClick={() => setPickerTarget('primary')}
+                        >
+                          <Sparkles size={14} />
+                          <span>选择模型</span>
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {/* Per-Agent ACP Override Card */}
+                  {llm.mode === 'acp_live' && (
+                    <div className="s-section">
+                      <div className="s-section-head">
+                        <h4 className="s-section-title">ACP 专属命令、模式与模型覆写</h4>
+                      </div>
+                      <div className="s-card">
+                        <div className="s-row is-stack">
+                          <div className="agent-wb-knob-grid">
+                            <div className="field-group">
+                              <label className="field-label">ACP 启动命令（留空继承全局）</label>
+                              <input
+                                className="s-input is-mono"
+                                style={{ maxWidth: 'none', width: '100%' }}
+                                placeholder="例如：omp（留空继承全局）"
+                                value={llm.acpCommand || ''}
+                                onChange={(e) =>
+                                  setLlm({ ...llm, acpCommand: e.target.value || undefined })
+                                }
+                              />
+                            </div>
+                            <div className="field-group">
+                              <label className="field-label">启动参数（空格分隔）</label>
+                              <input
+                                className="s-input is-mono"
+                                style={{ maxWidth: 'none', width: '100%' }}
+                                placeholder="--mode=acp"
+                                value={agentAcpArgsText}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setAgentAcpArgsText(raw);
+                                  const parsed = raw
+                                    .split(/[\s,]+/)
+                                    .map((s) => s.trim())
+                                    .filter(Boolean);
+                                  setLlm({
+                                    ...llm,
+                                    acpArgs: parsed.length > 0 ? parsed : undefined,
+                                  });
+                                }}
+                              />
+                            </div>
+                            <div className="field-group">
+                              <label className="field-label">ACP 模型 ID（可选）</label>
+                              <input
+                                className="s-input is-mono"
+                                style={{ maxWidth: 'none', width: '100%' }}
+                                placeholder="留空使用 ACP 默认模型"
+                                value={llm.model}
+                                onChange={(e) => setLlm({ ...llm, model: e.target.value })}
+                              />
+                            </div>
+                            <div className="field-group">
+                              <label className="field-label">ACP 会话模式 (modeId，可选)</label>
+                              {agentAcpProbe?.ok && agentAcpProbe.modes.length > 0 ? (
+                                <select
+                                  className="s-select"
+                                  style={{ maxWidth: 'none', width: '100%' }}
+                                  value={llm.acpModeId || ''}
+                                  onChange={(e) =>
+                                    setLlm({ ...llm, acpModeId: e.target.value || undefined })
+                                  }
+                                >
+                                  <option value="">默认模式</option>
+                                  {agentAcpProbe.modes.map((m) => (
+                                    <option key={m.value} value={m.value}>
+                                      {m.name ? `${m.name} (${m.value})` : m.value}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <input
+                                  className="s-input is-mono"
+                                  style={{ maxWidth: 'none', width: '100%' }}
+                                  placeholder="留空默认"
+                                  value={llm.acpModeId || ''}
+                                  onChange={(e) =>
+                                    setLlm({ ...llm, acpModeId: e.target.value || undefined })
+                                  }
+                                />
+                              )}
+                            </div>
+                          </div>
+
+                          {agentAcpProbe?.ok && agentAcpProbe.models.length > 0 && (
+                            <div style={{ marginTop: 10 }}>
+                              <div className="s-row-desc" style={{ marginBottom: 6 }}>
+                                探测到的 ACP 模型（点击填入）：
+                              </div>
+                              <div className="lg-skill-chips">
+                                {agentAcpProbe.models.map((m) => (
+                                  <button
+                                    key={m.value}
+                                    type="button"
+                                    className={`lg-skill-chip ${llm.model === m.value ? 'is-active' : ''}`}
+                                    onClick={() => setLlm({ ...llm, model: m.value })}
+                                  >
+                                    <span>{m.name || m.value}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Fallback Model Compact Card */}
                   <div className="s-section">

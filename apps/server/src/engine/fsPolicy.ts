@@ -42,6 +42,8 @@ const UNIVERSAL_DENIED_SEGMENTS = new Set([
   '.pi',
   '.pi-sessions',
   '.pi-agent',
+  '.acp-sessions',
+  '.acp-session.json',
   'node_modules',
 ]);
 
@@ -207,6 +209,13 @@ function evaluateKpAccess(
     relPosix === 'assets.json'
   ) {
     return { allowed: true, relPosix };
+  }
+  if (top === 'worldbox') {
+    return {
+      allowed: false,
+      relPosix,
+      reason: 'worldbox/ 世界沙盘状态与蓝图受保护，禁止直接 write/edit；请改用 kp_worldbox 工具执行操作。',
+    };
   }
   if (top === 'players') {
     if (segs[1] !== agent.id) {
@@ -375,6 +384,15 @@ function evaluatePlayerAccess(
       allowed: false,
       relPosix,
       reason: `权限拦截：任务卡「${relPosix}」为暗线或不属于你的可见范围。`,
+    };
+  }
+
+  // 5.5 worldbox/ — strictly KP-only WorldBox overlay, bindings & blueprint store (non-KP receives fog-projected views via API/WS/pl_worldbox_chronicle)
+  if (top === 'worldbox') {
+    return {
+      allowed: false,
+      relPosix,
+      reason: '权限拦截：worldbox/ 世界沙盘与 KP 叠加层为 KP 专属，玩家不可读取或修改。',
     };
   }
 
@@ -605,6 +623,7 @@ export function evaluateBashCommand(
     const playerBlocked: Array<{ re: RegExp; reason: string }> = [
       { re: /KP_SYSTEM\.md|STAGE_SYSTEM\.md/i, reason: '玩家不可访问 KP / 舞台专用系统文件' },
       { re: /\bpuppets\/[^/\s]+\.json\b/i, reason: '玩家不可读取 puppets/*.json 原始配置文件' },
+      { re: /(?:^|[\s/'";|&])worldbox(?:\/|$|\s|['";|&])/i, reason: '玩家不可访问 worldbox/ 世界沙盘存档与叠加层' },
     ];
     for (const rule of playerBlocked) {
       if (rule.re.test(cmd)) {

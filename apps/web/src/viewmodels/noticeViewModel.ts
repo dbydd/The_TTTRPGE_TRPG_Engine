@@ -91,6 +91,7 @@ const EXACT_DESCRIPTIONS: Record<string, ApiRequestDescription> = {
   'POST /api/table/retry': { label: '重试 AI 回复', aiTurn: true },
   'POST /api/table/free-chat': { label: '自由开麦', aiTurn: true },
   'POST /api/table/free-chat/stop': { label: '停止自由开麦', aiTurn: false },
+  'POST /api/table/preempt': { label: '抢占桌边发言', aiTurn: false },
   'POST /api/table/request-check': { label: '发起检定', aiTurn: false },
   'POST /api/table/roll': { label: '掷骰', aiTurn: false },
   'POST /api/table/roll-batch': { label: '批量掷骰', aiTurn: false },
@@ -101,6 +102,19 @@ const EXACT_DESCRIPTIONS: Record<string, ApiRequestDescription> = {
   'POST /api/stage/regenerate': { label: '重新生成演出', aiTurn: true },
   'POST /api/stage/stop': { label: '停止演出', aiTurn: false },
   'POST /api/stage/swipe': { label: '切换演出版本', aiTurn: false },
+  'POST /api/stage/scene': { label: '更新场景分镜', aiTurn: false },
+  'POST /api/widget-templates': { label: '收藏画布模板', aiTurn: false },
+  'POST /api/worldbox/connect': { label: '连接 WorldBox', aiTurn: false },
+  'POST /api/worldbox/disconnect': { label: '断开 WorldBox', aiTurn: false },
+  'POST /api/worldbox/probe': { label: '只读探测 WorldBox', aiTurn: false },
+  'POST /api/worldbox/sync': { label: '同步沙盘编年史', aiTurn: false },
+  'POST /api/worldbox/control': { label: '控制沙盘时间', aiTurn: false },
+  'POST /api/worldbox/action': { label: '施展沙盘神力', aiTurn: false },
+  'POST /api/worldbox/blueprint/import': { label: '导入世界蓝图', aiTurn: false },
+  'POST /api/worldbox/blueprint/build': { label: '重建 WorldBox 世界', aiTurn: false },
+  'POST /api/worldbox/blueprint/load-archive': { label: '快载原生存档', aiTurn: false },
+  'POST /api/worldbox/saves': { label: 'WorldBox 存读档', aiTurn: false },
+  'POST /api/worldbox/overlay': { label: '更新迷雾与绑定', aiTurn: false },
   'POST /api/widgets': { label: '创建画布标签', aiTurn: false },
   'POST /api/widgets/install-template': { label: '挂载画布模板', aiTurn: false },
   'POST /api/widgets/dispatch': { label: '画布事件转发', aiTurn: false },
@@ -120,6 +134,20 @@ export function describeApiRequest(method: string, path: string): ApiRequestDesc
   const m = method.toUpperCase();
   const exact = EXACT_DESCRIPTIONS[`${m} ${path}`];
   if (exact) return exact;
+  if (path.startsWith('/api/stage/entries/')) {
+    if (m === 'PATCH') return { label: '编辑舞台演出', aiTurn: false };
+    if (m === 'DELETE') return { label: '删除舞台演出', aiTurn: false };
+  }
+  if (path.startsWith('/api/table/messages/')) {
+    if (m === 'PATCH') return { label: '编辑桌边消息', aiTurn: false };
+    if (m === 'DELETE') return { label: '删除桌边消息', aiTurn: false };
+  }
+  if (path.startsWith('/api/widget-templates/') && m === 'DELETE') {
+    return { label: '删除自定义模板', aiTurn: false };
+  }
+  if (path.startsWith('/api/widgets/') && path.endsWith('/heal') && m === 'POST') {
+    return { label: '派发 KP 修复画布', aiTurn: false };
+  }
   if (path.startsWith('/api/widgets/') && path !== '/api/widgets/templates') {
     if (m === 'DELETE') return { label: '关闭画布标签', aiTurn: false };
     if (m === 'PUT' || m === 'PATCH') return { label: '保存画布标签', aiTurn: false };
@@ -151,6 +179,7 @@ export interface ModelSetupFields {
   agentMode?: string;
   agentBaseUrl?: string;
   agentModel?: string;
+  acpCommand?: string;
 }
 
 /**
@@ -161,6 +190,12 @@ export function describeModelSetupHint(config: ModelSetupFields | null | undefin
   if (!config) return null;
   if (config.agentMode === 'demo') {
     return '当前是演示模式：KP 与 AI 玩家的回复是预置示例，没有调用真实模型。';
+  }
+  if (config.agentMode === 'acp_live') {
+    if (!config.acpCommand?.trim()) {
+      return '尚未配置 ACP 启动命令，AI 回合会失败。';
+    }
+    return null;
   }
   if (!config.agentBaseUrl?.trim() || !config.agentModel?.trim()) {
     return '尚未配置模型地址或模型名，AI 回合会失败。';

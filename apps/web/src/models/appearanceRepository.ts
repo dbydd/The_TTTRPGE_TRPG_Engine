@@ -34,6 +34,8 @@ export interface AppearancePreferences {
   swipeNavigation: boolean;
   /** Haptic tick (navigator.vibrate) on portrait tab switches, where supported. */
   haptics: boolean;
+  /** Anti-spoiler pure player lock: hides KP perspective switch & forces human_pl. */
+  purePlLock: boolean;
 }
 
 export const DEFAULT_APPEARANCE: AppearancePreferences = {
@@ -44,6 +46,7 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
   specular: true,
   swipeNavigation: true,
   haptics: true,
+  purePlLock: false,
 };
 
 const MOTION_VALUES: ReadonlyArray<MotionPreference> = ['system', 'full', 'reduced'];
@@ -70,6 +73,7 @@ export function normalizeAppearance(raw: unknown): AppearancePreferences {
     specular: bool(src.specular, DEFAULT_APPEARANCE.specular),
     swipeNavigation: bool(src.swipeNavigation, DEFAULT_APPEARANCE.swipeNavigation),
     haptics: bool(src.haptics, DEFAULT_APPEARANCE.haptics),
+    purePlLock: bool(src.purePlLock, DEFAULT_APPEARANCE.purePlLock),
   };
 }
 

@@ -3,6 +3,7 @@ import {
   Droplets,
   Hand,
   Image as ImageIcon,
+  Lock,
   Orbit,
   RotateCcw,
   Sparkles,
@@ -455,6 +456,13 @@ export const AppearancePanel: React.FC = () => {
               hint="切换分区时轻微震动（设备支持时）"
               checked={prefs.haptics}
               onChange={(v) => vm.setPreference('haptics', v)}
+            />
+            <LiquidToggle
+              icon={<Lock size={16} />}
+              label="纯玩家防剧透锁定"
+              hint="隐藏 KP 幕后视角与 L4 秘密，防止手滑切视角剧透"
+              checked={prefs.purePlLock}
+              onChange={(v) => vm.setPreference('purePlLock', v)}
             />
           </div>
         </div>

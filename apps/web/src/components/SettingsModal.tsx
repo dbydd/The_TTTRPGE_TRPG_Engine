@@ -8,6 +8,7 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
+  Lock,
   Pencil,
   Plus,
   Puzzle,
@@ -17,10 +18,12 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   TerminalSquare,
   Trash2,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import type { PiStatusPayload } from '../models/campaignRepository';
 import { trpgApi } from '../api/client';
@@ -37,6 +40,8 @@ import {
 } from '../viewmodels';
 import { ModelPickerModal } from './ModelPickerModal';
 import type {
+  AcpPresetItem,
+  AcpProbeResponse,
   CheckpointInfo,
   DiceRulesetId,
   DiscoveredModel,
@@ -53,6 +58,9 @@ import type {
 export interface SettingsModalProps {
   userRole: UserRole;
   onChangeRole: (role: UserRole) => void;
+  purePlLock?: boolean;
+  onTogglePurePlLock?: (locked: boolean) => void;
+  onOpenQuickStart?: () => void;
   campaignTitle: string;
   activeProjectId: string;
   onOpenRoster: () => void;
@@ -106,10 +114,10 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     id: 'models',
-    label: '模型路由',
+    label: '模型路由与 ACP',
     group: 'app',
     icon: <Cpu size={15} />,
-    keywords: '模型 供应商 协议 openai anthropic responses 默认 玩家 人偶 agent puppet 备用 降级 fallback',
+    keywords: '模型 供应商 协议 openai anthropic responses acp omp cli 智能体 默认 玩家 人偶 agent puppet 备用 降级 fallback',
   },
   {
     id: 'system_one',
@@ -291,6 +299,9 @@ const AssignedModelSummary: React.FC<{
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   userRole,
   onChangeRole,
+  purePlLock = false,
+  onTogglePurePlLock,
+  onOpenQuickStart,
   campaignTitle,
   activeProjectId,
   onOpenRoster,
@@ -347,6 +358,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [syncAllAgents, setSyncAllAgents] = useState(false);
   const [syncAllPuppets, setSyncAllPuppets] = useState(false);
 
+  // ACP presets & probe state
+  const [acpPresets, setAcpPresets] = useState<AcpPresetItem[]>([]);
+  const [acpPresetsLoading, setAcpPresetsLoading] = useState(false);
+  const [acpArgsText, setAcpArgsText] = useState((modelConfig.acpArgs || ['--mode=acp']).join(' '));
+  const [puppetAcpArgsText, setPuppetAcpArgsText] = useState(
+    (modelConfig.puppetAcpArgs || []).join(' ')
+  );
+  const [acpProbing, setAcpProbing] = useState(false);
+  const [acpProbeResult, setAcpProbeResult] = useState<AcpProbeResponse | null>(null);
+
   // Local LLMWiki quick browser/editor state
   const [wikiOverview, setWikiOverview] = useState<LlmWikiOverview | null>(null);
   const [wikiLoading, setWikiLoading] = useState(false);
@@ -394,6 +415,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     );
     setGlobalExtText((modelConfig.piExtensions || []).join('\n'));
     setGlobalSkillText((modelConfig.piSkills || []).join('\n'));
+    setAcpArgsText((modelConfig.acpArgs || ['--mode=acp']).join(' '));
+    setPuppetAcpArgsText((modelConfig.puppetAcpArgs || []).join(' '));
   }, [modelConfig, activeProjectId]);
 
   useEffect(() => {
@@ -448,12 +471,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const refreshAcpPresets = async () => {
+    setAcpPresetsLoading(true);
+    try {
+      const list = await managementVM.getAcpPresets();
+      setAcpPresets(list);
+    } catch {
+      // ignore if offline
+    } finally {
+      setAcpPresetsLoading(false);
+    }
+  };
+
+  const handleProbeAcp = async (overrideCmd?: string, overrideArgs?: string[]) => {
+    const cmd = (overrideCmd ?? cfg.acpCommand ?? 'omp').trim();
+    if (!cmd) {
+      setToast({ text: '请先填写 ACP 启动命令（例如 omp）', isError: true });
+      return;
+    }
+    const args =
+      overrideArgs ??
+      acpArgsText
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    setAcpProbing(true);
+    setToast(null);
+    try {
+      const res = await managementVM.probeAcp({ command: cmd, args });
+      setAcpProbeResult(res);
+      if (res.ok) {
+        setCfg((prev) => ({
+          ...prev,
+          acpCommand: cmd,
+          acpArgs: args,
+          acpModel: prev.acpModel || res.currentModel || prev.acpModel,
+          acpModeId: prev.acpModeId || res.currentMode || prev.acpModeId,
+        }));
+        const label = res.agentInfo?.title || res.agentInfo?.name || cmd;
+        setToast({
+          text: `ACP 探测成功：${label}${res.agentInfo?.version ? ` v${res.agentInfo.version}` : ''} · 发现 ${res.models.length} 个模型 / ${res.modes.length} 个模式 (${res.latencyMs}ms)`,
+        });
+      } else {
+        setToast({
+          text: `ACP 探测失败：${res.error || '未能完成握手'}`,
+          isError: true,
+        });
+      }
+    } catch (err) {
+      setToast({ text: `ACP 探测异常：${String(err)}`, isError: true });
+    } finally {
+      setAcpProbing(false);
+    }
+  };
+
   useEffect(() => {
     if (activeTab === 'plugins' || activeTab === 'hindsight') {
       void refreshPiStatus();
     }
     if (activeTab === 'models' || activeTab === 'system_one') {
       void pickerVM.loadCatalog(false);
+    }
+    if (activeTab === 'models') {
+      void refreshAcpPresets();
     }
     if (activeTab === 'storage') {
       void refreshLlmWiki();
@@ -965,18 +1045,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </SettingRow>
                         <SettingRow
                           label="当前桌边视角"
-                          desc="人类 KP 视角解锁幕后绝密工作区（L4）与舞台旁白控制。"
+                          desc={
+                            purePlLock
+                              ? '已开启「纯玩家防剧透锁定」，人类 KP 视角已隐藏，防止误触剧透。'
+                              : '人类 KP 视角解锁幕后绝密工作区（L4）与舞台旁白控制。'
+                          }
                         >
                           <SegmentedControl<UserRole>
                             value={userRole}
                             onChange={onChangeRole}
-                            options={[
-                              { value: 'human_pl', label: '人类 PL' },
-                              { value: 'human_kp', label: '人类 KP' },
-                              { value: 'spectator', label: '观战' },
-                            ]}
+                            options={
+                              purePlLock
+                                ? [
+                                    { value: 'human_pl', label: '人类 PL' },
+                                    { value: 'spectator', label: '观战' },
+                                  ]
+                                : [
+                                    { value: 'human_pl', label: '人类 PL' },
+                                    { value: 'human_kp', label: '人类 KP' },
+                                    { value: 'spectator', label: '观战' },
+                                  ]
+                            }
                           />
                         </SettingRow>
+                        {onTogglePurePlLock && (
+                          <SettingRow
+                            label="纯玩家防剧透锁定"
+                            desc="开启后隐藏顶栏与设置中的「人类 KP」视角切换，避免单人/纯玩家跑团时意外看到幕后剧透。"
+                          >
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                              {purePlLock && (
+                                <span className="s-status-pill is-ok">
+                                  <Lock size={11} style={{ marginRight: 4, verticalAlign: '-1px' }} />
+                                  已锁定
+                                </span>
+                              )}
+                              <ToggleSwitch
+                                checked={purePlLock}
+                                onChange={onTogglePurePlLock}
+                                ariaLabel="切换纯玩家防剧透锁定"
+                              />
+                            </div>
+                          </SettingRow>
+                        )}
                       </div>
                     </div>
 
@@ -1057,6 +1168,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           desc="单独配置某位 AI 玩家/人偶的专属模型、私有 MCP、头像立绘或导出小说体团录。"
                         >
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {onOpenQuickStart && (
+                              <button
+                                type="button"
+                                className="s-chip-btn is-accent"
+                                onClick={onOpenQuickStart}
+                              >
+                                <Zap size={13} /> 30秒快速配置向导
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="s-chip-btn"
@@ -1094,9 +1214,239 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </>
                 )}
 
-                {/* 2. 模型路由 */}
+                {/* 2. 模型路由与 ACP */}
                 {activeTab === 'models' && (
                   <>
+                    {/* Section 0: 全局运行模式（LLM API / ACP 智能体协议） */}
+                    <div className="s-section">
+                      <div className="s-section-head">
+                        <div>
+                          <h4 className="s-section-title">全局运行引擎（LLM API / ACP 智能体协议）</h4>
+                          <div className="s-section-sub">
+                            可选择直连 HTTP LLM 供应商，或通过 ACP（Agent Client Protocol）连接本机智能体 CLI（如 omp），免填 API Key。
+                          </div>
+                        </div>
+                        {onOpenQuickStart && (
+                          <button
+                            type="button"
+                            className="s-chip-btn is-accent"
+                            onClick={onOpenQuickStart}
+                          >
+                            <Zap size={12} /> 30秒向导
+                          </button>
+                        )}
+                      </div>
+                      <div className="s-card">
+                        <SettingRow
+                          label="全局玩家区（Agent）运行模式"
+                          desc="选择「ACP 智能体协议」后，由本机 ACP CLI 托管推理与工具循环；其余模式使用下方 LLM 供应商目录。"
+                        >
+                          <SegmentedControl<ModelRoutingConfig['agentMode']>
+                            value={cfg.agentMode || 'magpie_live'}
+                            onChange={(nextMode) =>
+                              setCfg((prev) => ({
+                                ...prev,
+                                agentMode: nextMode,
+                                ...(nextMode === 'acp_live' && !prev.acpCommand
+                                  ? { acpCommand: 'omp', acpArgs: ['--mode=acp'] }
+                                  : {}),
+                              }))
+                            }
+                            options={[
+                              { value: 'magpie_live', label: 'LLM API' },
+                              { value: 'acp_live', label: 'ACP 智能体' },
+                              { value: 'pi_cli_live', label: 'Pi CLI' },
+                              { value: 'demo', label: '演示模式' },
+                            ]}
+                          />
+                        </SettingRow>
+
+                        {cfg.agentMode === 'acp_live' && (
+                          <>
+                            <div className="s-row is-stack">
+                              <div className="s-row-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 8, flexWrap: 'wrap' }}>
+                                <div>
+                                  <div className="s-row-label">本机已检测 ACP 智能体预设</div>
+                                  <div className="s-row-desc">点击一键填入 command 与 args，然后探测可用模式与模型。</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="s-chip-btn"
+                                  disabled={acpPresetsLoading}
+                                  onClick={() => void refreshAcpPresets()}
+                                >
+                                  <RefreshCw size={12} className={acpPresetsLoading ? 'omp-spin' : undefined} />
+                                  <span>{acpPresetsLoading ? '扫描中…' : '刷新预设'}</span>
+                                </button>
+                              </div>
+                              <div className="lg-skill-chips">
+                                {acpPresets.length === 0 ? (
+                                  <span className="s-row-desc">
+                                    暂无自动预设，可直接在下方填写 ACP 启动命令（如 <code>omp</code> / <code>--mode=acp</code>）。
+                                  </span>
+                                ) : (
+                                  acpPresets.map((preset) => {
+                                    const active =
+                                      cfg.acpCommand === preset.command &&
+                                      (cfg.acpArgs || []).join(' ') === preset.args.join(' ');
+                                    return (
+                                      <button
+                                        key={preset.id}
+                                        type="button"
+                                        className={`lg-skill-chip ${active ? 'is-active' : ''}`}
+                                        onClick={() => {
+                                          setCfg((prev) => ({
+                                            ...prev,
+                                            acpCommand: preset.command,
+                                            acpArgs: preset.args,
+                                          }));
+                                          setAcpArgsText(preset.args.join(' '));
+                                        }}
+                                        title={`${preset.command} ${preset.args.join(' ')}`.trim()}
+                                      >
+                                        <Terminal size={11} />
+                                        <span>{preset.label}</span>
+                                        <span
+                                          className="tabular"
+                                          style={{
+                                            opacity: 0.8,
+                                            color: preset.available ? 'var(--safe)' : 'var(--text-muted)',
+                                          }}
+                                        >
+                                          {preset.available ? '可用' : '未检出'}
+                                        </span>
+                                      </button>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="s-row is-stack">
+                              <div className="s-provider-editor-grid">
+                                <div className="s-field">
+                                  <label className="s-field-label">ACP 启动命令 (command)</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder="omp"
+                                    value={cfg.acpCommand || ''}
+                                    onChange={(e) => setCfg({ ...cfg, acpCommand: e.target.value })}
+                                  />
+                                </div>
+                                <div className="s-field">
+                                  <label className="s-field-label">启动参数 (args，空格分隔)</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder="--mode=acp"
+                                    value={acpArgsText}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      setAcpArgsText(raw);
+                                      setCfg({
+                                        ...cfg,
+                                        acpArgs: raw
+                                          .split(/[\s,]+/)
+                                          .map((s) => s.trim())
+                                          .filter(Boolean),
+                                      });
+                                    }}
+                                  />
+                                </div>
+                                <div className="s-field">
+                                  <label className="s-field-label">ACP 模型 ID（可选，留空用默认）</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder="留空则使用 ACP 智能体默认模型"
+                                    value={cfg.acpModel || ''}
+                                    onChange={(e) =>
+                                      setCfg({ ...cfg, acpModel: e.target.value || undefined })
+                                    }
+                                  />
+                                </div>
+                                <div className="s-field">
+                                  <label className="s-field-label">ACP 会话模式 (modeId，可选)</label>
+                                  {acpProbeResult?.ok && acpProbeResult.modes.length > 0 ? (
+                                    <select
+                                      className="s-select"
+                                      style={{ maxWidth: 'none', width: '100%' }}
+                                      value={cfg.acpModeId || ''}
+                                      onChange={(e) =>
+                                        setCfg({ ...cfg, acpModeId: e.target.value || undefined })
+                                      }
+                                    >
+                                      <option value="">默认模式</option>
+                                      {acpProbeResult.modes.map((m) => (
+                                        <option key={m.value} value={m.value}>
+                                          {m.name ? `${m.name} (${m.value})` : m.value}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <input
+                                      className="s-input is-mono"
+                                      style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                      placeholder="留空默认（探测后可下拉选择）"
+                                      value={cfg.acpModeId || ''}
+                                      onChange={(e) =>
+                                        setCfg({ ...cfg, acpModeId: e.target.value || undefined })
+                                      }
+                                    />
+                                  )}
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 10, flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className="s-chip-btn is-accent"
+                                  disabled={acpProbing}
+                                  onClick={() => void handleProbeAcp()}
+                                >
+                                  {acpProbing ? (
+                                    <RefreshCw size={12} className="omp-spin" />
+                                  ) : (
+                                    <Terminal size={12} />
+                                  )}
+                                  <span>{acpProbing ? '正在探测 ACP 智能体…' : '一键探测 ACP 智能体'}</span>
+                                </button>
+                                {acpProbeResult?.ok && (
+                                  <span className="s-status-pill is-ok tabular">
+                                    已握手：{acpProbeResult.agentInfo?.title || acpProbeResult.agentInfo?.name || acpProbeResult.command}
+                                    {acpProbeResult.agentInfo?.version ? ` v${acpProbeResult.agentInfo.version}` : ''}
+                                    {` · ${acpProbeResult.latencyMs}ms`}
+                                  </span>
+                                )}
+                              </div>
+
+                              {acpProbeResult?.ok && acpProbeResult.models.length > 0 && (
+                                <div style={{ marginTop: 10 }}>
+                                  <div className="s-row-desc" style={{ marginBottom: 6 }}>
+                                    探测到的 ACP 模型（点击设为全局 Agent 模型）：
+                                  </div>
+                                  <div className="lg-skill-chips">
+                                    {acpProbeResult.models.map((m) => (
+                                      <button
+                                        key={m.value}
+                                        type="button"
+                                        className={`lg-skill-chip ${cfg.acpModel === m.value ? 'is-active' : ''}`}
+                                        onClick={() => setCfg({ ...cfg, acpModel: m.value })}
+                                        title={m.description || m.value}
+                                      >
+                                        <span>{m.name || m.value}</span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
                     {/* Section 1: 模型供应商（通用协议注册表） */}
                     <div className="s-section">
                       <div className="s-section-head">
@@ -1377,16 +1727,147 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           </div>
                         </div>
 
-                        <div className="s-row">
-                          <div className="s-row-info">
-                            <div className="s-row-label">人偶区（Puppet / IC）默认模型</div>
-                            <AssignedModelSummary
-                              api={cfg.puppetApi}
-                              baseUrl={cfg.puppetBaseUrl}
-                              model={cfg.puppetModel}
-                              providers={projectProviders}
-                              emptyText="尚未指派默认人偶模型"
-                            />
+                        <div className="s-row is-stack">
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 10, flexWrap: 'wrap' }}>
+                            <div className="s-row-info">
+                              <div className="s-row-label">人偶区（Puppet / IC）运行引擎与默认模型</div>
+                              {cfg.puppetRunMode === 'acp' ? (
+                                <div className="s-assigned-summary">
+                                  <span className="s-proto-pill is-openai-responses">ACP</span>
+                                  <span className="s-assigned-sep">·</span>
+                                  <span className="s-assigned-provider omp-mono">
+                                    {cfg.puppetAcpCommand?.trim() || cfg.acpCommand?.trim() || 'omp'}
+                                  </span>
+                                  <span className="s-assigned-sep">·</span>
+                                  <span className="s-assigned-model omp-mono">
+                                    {cfg.puppetAcpModel?.trim() || cfg.acpModel?.trim() || '默认模型'}
+                                  </span>
+                                </div>
+                              ) : (
+                                <AssignedModelSummary
+                                  api={cfg.puppetApi}
+                                  baseUrl={cfg.puppetBaseUrl}
+                                  model={cfg.puppetModel}
+                                  providers={projectProviders}
+                                  emptyText="尚未指派默认人偶模型"
+                                />
+                              )}
+                            </div>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <SegmentedControl<'llm_api' | 'acp'>
+                                value={cfg.puppetRunMode === 'acp' ? 'acp' : 'llm_api'}
+                                onChange={(mode) =>
+                                  setCfg((prev) => ({
+                                    ...prev,
+                                    puppetRunMode: mode,
+                                    ...(mode === 'acp' ? { puppetLiveEnabled: true } : {}),
+                                  }))
+                                }
+                                options={[
+                                  { value: 'llm_api', label: 'LLM API' },
+                                  { value: 'acp', label: 'ACP 智能体' },
+                                ]}
+                              />
+                              {cfg.puppetRunMode !== 'acp' && (
+                                <button
+                                  type="button"
+                                  className="s-chip-btn is-accent"
+                                  onClick={() => setPickerTarget('puppet')}
+                                >
+                                  <Sparkles size={12} /> 选择模型
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {cfg.puppetRunMode === 'acp' && (
+                            <div style={{ width: '100%', marginTop: 8 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                                <span className="s-row-desc">
+                                  留空将自动复用全局 ACP 启动命令与模式，也可为人偶区单独指定命令和文笔模型。
+                                </span>
+                                <button
+                                  type="button"
+                                  className="s-chip-btn"
+                                  onClick={() => {
+                                    const inheritedArgs = cfg.acpArgs || ['--mode=acp'];
+                                    setCfg((prev) => ({
+                                      ...prev,
+                                      puppetAcpCommand: prev.acpCommand || 'omp',
+                                      puppetAcpArgs: inheritedArgs,
+                                      puppetAcpModel: prev.acpModel,
+                                      puppetAcpModeId: prev.acpModeId,
+                                    }));
+                                    setPuppetAcpArgsText(inheritedArgs.join(' '));
+                                    setToast({ text: '已复制全局 ACP 配置至人偶区' });
+                                  }}
+                                >
+                                  复用全局 ACP 命令
+                                </button>
+                              </div>
+                              <div className="s-provider-editor-grid">
+                                <div className="s-field">
+                                  <label className="s-field-label">人偶 ACP 命令（留空复用全局）</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder={cfg.acpCommand || 'omp'}
+                                    value={cfg.puppetAcpCommand || ''}
+                                    onChange={(e) =>
+                                      setCfg({ ...cfg, puppetAcpCommand: e.target.value || undefined })
+                                    }
+                                  />
+                                </div>
+                                <div className="s-field">
+                                  <label className="s-field-label">人偶 ACP 参数（空格分隔）</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder={(cfg.acpArgs || ['--mode=acp']).join(' ')}
+                                    value={puppetAcpArgsText}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      setPuppetAcpArgsText(raw);
+                                      const parsed = raw
+                                        .split(/[\s,]+/)
+                                        .map((s) => s.trim())
+                                        .filter(Boolean);
+                                      setCfg({
+                                        ...cfg,
+                                        puppetAcpArgs: parsed.length > 0 ? parsed : undefined,
+                                      });
+                                    }}
+                                  />
+                                </div>
+                                <div className="s-field">
+                                  <label className="s-field-label">人偶 ACP 模型 ID（可选）</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder={cfg.acpModel || '留空跟随 ACP 默认模型'}
+                                    value={cfg.puppetAcpModel || ''}
+                                    onChange={(e) =>
+                                      setCfg({ ...cfg, puppetAcpModel: e.target.value || undefined })
+                                    }
+                                  />
+                                </div>
+                                <div className="s-field">
+                                  <label className="s-field-label">人偶 ACP 会话模式（可选）</label>
+                                  <input
+                                    className="s-input is-mono"
+                                    style={{ maxWidth: 'none', width: '100%', minWidth: 0 }}
+                                    placeholder={cfg.acpModeId || '留空跟随默认'}
+                                    value={cfg.puppetAcpModeId || ''}
+                                    onChange={(e) =>
+                                      setCfg({ ...cfg, puppetAcpModeId: e.target.value || undefined })
+                                    }
+                                  />
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          <div style={{ width: '100%' }}>
                             <label className="s-inline-check">
                               <input
                                 type="checkbox"
@@ -1405,15 +1886,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               />
                               <span>开启人偶实时模型演绎（关闭后回退至离线演示模板）</span>
                             </label>
-                          </div>
-                          <div className="s-row-ctrl">
-                            <button
-                              type="button"
-                              className="s-chip-btn is-accent"
-                              onClick={() => setPickerTarget('puppet')}
-                            >
-                              <Sparkles size={12} /> 选择模型
-                            </button>
                           </div>
                         </div>
 

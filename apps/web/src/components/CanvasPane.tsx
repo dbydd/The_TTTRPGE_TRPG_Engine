@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BookmarkPlus,
   CheckSquare,
   Clock,
   Code2,
   Edit3,
+  Globe,
   LayoutGrid,
   Map as MapIcon,
   Plus,
@@ -13,21 +15,35 @@ import {
   ScrollText,
   Send,
   Sparkles,
+  Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
+  WORLD_BOX_TAB_ID,
   useAppSelector,
   useCanvasViewModel,
+  useNoticeViewModel,
 } from '../viewmodels';
+import { WorldBoxPanel } from './WorldBoxPanel';
+import {
+  PaneWindowControls,
+  type DesktopPaneLayoutControl,
+} from './liquid/PaneWindowControls';
 import type { WidgetEventTarget, WidgetTemplateMeta } from '../types/trpg';
 
-function injectBaseHref(html: string, origin: string): string {
-  if (!origin || /<base\s/i.test(html)) return html;
-  const baseTag = `<base href="${origin.replace(/"/g, '&quot;')}/" />`;
+function injectBaseHref(html: string, origin: string, widgetId = ''): string {
+  const errorHookScript = `<script>(function(){if(window.__tttrpgeErrHooked)return;window.__tttrpgeErrHooked=true;var wid=${JSON.stringify(widgetId)};function report(msg,line,stack){try{window.parent&&window.parent.postMessage({source:'tttrpge-widget',widgetId:wid,action:'__widget_runtime_error__',payload:{message:String(msg||'Script runtime error'),line:typeof line==='number'&&line>0?line:undefined,stack:stack?String(stack).slice(0,1200):undefined}},'*');}catch(_){}}window.addEventListener('error',function(e){report((e&&e.message)||'Script error',e&&typeof e.lineno==='number'?e.lineno:undefined,e&&e.error&&e.error.stack);});window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;report((r&&r.message)||String(r||'Unhandled promise rejection'),undefined,r&&r.stack);});})();</script>`;
+  const baseTag =
+    origin && !/<base\s/i.test(html)
+      ? `<base href="${origin.replace(/"/g, '&quot;')}/" />`
+      : '';
+  const inject = [baseTag, errorHookScript].filter(Boolean).join('\n');
+  if (!inject) return html;
   if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head[^>]*>/i, (m) => `${m}\n${baseTag}`);
+    return html.replace(/<head[^>]*>/i, (m) => `${m}\n${inject}`);
   }
-  return `<!doctype html><html><head>${baseTag}</head><body>${html}</body></html>`;
+  return `<!doctype html><html><head>${inject}</head><body>${html}</body></html>`;
 }
 
 function renderTemplateIcon(icon: WidgetTemplateMeta['icon']) {
@@ -48,8 +64,11 @@ function renderTemplateIcon(icon: WidgetTemplateMeta['icon']) {
   }
 }
 
-export const CanvasPane: React.FC = () => {
+export const CanvasPane: React.FC<{ paneLayout?: DesktopPaneLayoutControl }> = ({
+  paneLayout,
+}) => {
   const canvasVM = useCanvasViewModel();
+  const noticeVM = useNoticeViewModel();
   const state = useAppSelector((s) => ({
     campaign: s.campaign,
     canvasTab: s.canvasTab,
@@ -69,6 +88,15 @@ export const CanvasPane: React.FC = () => {
   const [codeDraft, setCodeDraft] = useState('');
   const [titleDraft, setTitleDraft] = useState('');
   const [savingCode, setSavingCode] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
+  const [healingWidget, setHealingWidget] = useState(false);
+  const [widgetRuntimeError, setWidgetRuntimeError] = useState<{
+    widgetId: string;
+    message: string;
+    line?: number;
+    stack?: string;
+  } | null>(null);
   const [bridgePanelOpen, setBridgePanelOpen] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
 
@@ -79,9 +107,17 @@ export const CanvasPane: React.FC = () => {
 
   const campaign = state.campaign;
   const widgets = campaign?.widgets ?? [];
+  const hasWorldBox = Boolean(campaign?.worldBox);
+  const isWorldBoxActive = hasWorldBox && state.canvasTab === WORLD_BOX_TAB_ID;
+  const isWorldBoxConnected =
+    campaign?.worldBox?.perspective === 'kp'
+      ? campaign.worldBox.connectionStatus === 'ready'
+      : Boolean(campaign?.worldBox?.connected);
   const activeWidget = useMemo(() => {
     if (widgets.length === 0) return undefined;
-    const preferredId = campaign?.activeWidgetId || state.canvasTab;
+    const preferredId =
+      campaign?.activeWidgetId ||
+      (state.canvasTab !== WORLD_BOX_TAB_ID ? state.canvasTab : '');
     return widgets.find((w) => w.id === preferredId) ?? widgets[0];
   }, [widgets, campaign?.activeWidgetId, state.canvasTab]);
   const activeWidgetId = activeWidget?.id ?? '';
@@ -158,6 +194,22 @@ export const CanvasPane: React.FC = () => {
       if (!data || data.source !== 'tttrpge-widget' || typeof data.action !== 'string') return;
       const widgetId = String(data.widgetId || activeWidgetId);
       const requestId = typeof data.requestId === 'string' ? data.requestId : undefined;
+
+      if (data.action === '__widget_runtime_error__') {
+        const errPayload = (
+          data.payload && typeof data.payload === 'object' ? data.payload : {}
+        ) as Record<string, unknown>;
+        const targetId = widgetId || activeWidgetId;
+        if (targetId) {
+          setWidgetRuntimeError({
+            widgetId: targetId,
+            message: String(errPayload.message || '画布脚本运行出错'),
+            line: typeof errPayload.line === 'number' ? errPayload.line : undefined,
+            stack: typeof errPayload.stack === 'string' ? errPayload.stack : undefined,
+          });
+        }
+        return;
+      }
 
       if (data.action === 'widget_ready' || data.action === 'request_state') {
         pushHostStateToIframe();
@@ -287,7 +339,7 @@ export const CanvasPane: React.FC = () => {
     }
   }, [state.lastWidgetDispatchEvent, activeWidgetId, postToIframe]);
 
-  // Sync code editor draft when active widget switches
+  // Sync code editor draft & clear stale error banner when active widget switches or updates
   useEffect(() => {
     if (activeWidget) {
       setCodeDraft(activeWidget.html);
@@ -295,11 +347,12 @@ export const CanvasPane: React.FC = () => {
     } else {
       setCodeEditorOpen(false);
     }
-  }, [activeWidget?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    setWidgetRuntimeError(null);
+  }, [activeWidget?.id, activeWidget?.html]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const preparedSrcDoc = useMemo(() => {
     if (!activeWidget) return '';
-    return injectBaseHref(activeWidget.html, hostOrigin);
+    return injectBaseHref(activeWidget.html, hostOrigin, activeWidget.id);
   }, [activeWidget, hostOrigin]);
 
   if (!campaign) return null;
@@ -352,44 +405,118 @@ export const CanvasPane: React.FC = () => {
     }
   };
 
+  const handleSaveAsTemplate = async () => {
+    if (!activeWidget || isReadOnly || savingTemplate) return;
+    setSavingTemplate(true);
+    try {
+      const saved = await canvasVM.saveWidgetTemplate({ widgetId: activeWidget.id });
+      noticeVM.push({
+        tone: 'success',
+        title: '已收藏为跨战役模板',
+        detail: `「${saved.title || activeWidget.title}」已保存到模板库，可在任意战役直接挂载。`,
+      });
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const handleDeleteCustomTemplate = async (templateId: string, title: string) => {
+    if (isReadOnly || deletingTemplateId) return;
+    setDeletingTemplateId(templateId);
+    try {
+      await canvasVM.deleteWidgetTemplate(templateId);
+      noticeVM.push({
+        tone: 'info',
+        title: '已删除自定义模板',
+        detail: `已从跨战役模板库移除「${title}」。`,
+      });
+    } finally {
+      setDeletingTemplateId(null);
+    }
+  };
+
+  const handleHealActiveWidget = async () => {
+    if (!activeWidget || !widgetRuntimeError || healingWidget) return;
+    setHealingWidget(true);
+    try {
+      await canvasVM.healWidget(activeWidget.id, {
+        error: widgetRuntimeError.message,
+        stack: widgetRuntimeError.stack,
+        line: widgetRuntimeError.line,
+      });
+      setWidgetRuntimeError(null);
+      noticeVM.push({
+        tone: 'success',
+        title: '已派发 KP 自动修复画布',
+        detail: `KP 已收到「${activeWidget.title}」的报错现场，修复后将自动热更新。`,
+      });
+    } finally {
+      setHealingWidget(false);
+    }
+  };
+
   const installedTemplateIds = new Set(
     widgets.map((w) => w.templateId || w.id).filter(Boolean)
   );
+  const isCollapsed = Boolean(paneLayout?.isCollapsed);
+  const isMaximized = Boolean(paneLayout?.isMaximized);
 
   return (
-    <section className="pane pane-canvas" aria-label="可编程自定义画布区">
+    <section
+      className={`pane pane-canvas ${isCollapsed ? 'is-collapsed' : ''} ${
+        isMaximized ? 'is-maximized' : ''
+      }`}
+      aria-label="可编程自定义画布区"
+    >
       <header className="pane-header">
-        <h2 className="pane-title">自定义画布</h2>
-        <div className="canvas-header-actions">
-          {!isReadOnly && (
-            <>
-              <button
-                type="button"
-                className="btn-quiet"
-                onClick={() => {
-                  setPickerOpen((v) => !v);
-                  setSpawnPromptOpen(false);
-                }}
-                title="从预制模板挂载标签页，或新建空白可编程自定义画布"
-              >
-                <Plus size={14} />
-                模板 / 新建
-              </button>
-              <button
-                type="button"
-                className="btn-quiet"
-                onClick={() => {
-                  setSpawnPromptOpen((v) => !v);
-                  setPickerOpen(false);
-                }}
-                title="向 KP 下达指令，现场热生成一段可交互 HTML/JS 画布并直接注册为标签页"
-              >
-                <Sparkles size={14} />
-                KP 热生成
-              </button>
-            </>
-          )}
-        </div>
+        {isCollapsed ? (
+          <>
+            <PaneWindowControls layout={paneLayout} paneTitle="自定义画布" />
+            <h2
+              className="pane-title"
+              onClick={paneLayout?.onToggleCollapse}
+              style={{ cursor: 'pointer' }}
+              title="点击展开自定义画布"
+            >
+              自定义画布
+            </h2>
+          </>
+        ) : (
+          <>
+            <h2 className="pane-title">自定义画布</h2>
+            <div className="canvas-header-actions">
+              {!isReadOnly && (
+                <>
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    onClick={() => {
+                      setPickerOpen((v) => !v);
+                      setSpawnPromptOpen(false);
+                    }}
+                    title="从预制模板挂载标签页，或新建空白可编程自定义画布"
+                  >
+                    <Plus size={14} />
+                    模板 / 新建
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    onClick={() => {
+                      setSpawnPromptOpen((v) => !v);
+                      setPickerOpen(false);
+                    }}
+                    title="向 KP 下达指令，现场热生成一段可交互 HTML/JS 画布并直接注册为标签页"
+                  >
+                    <Sparkles size={14} />
+                    KP 热生成
+                  </button>
+                </>
+              )}
+              <PaneWindowControls layout={paneLayout} paneTitle="自定义画布" />
+            </div>
+          </>
+        )}
       </header>
 
       {/* Quick KP Hot-Generate Bar */}
@@ -495,81 +622,137 @@ export const CanvasPane: React.FC = () => {
             {state.widgetTemplates.map((tpl) => {
               const isMounted = installedTemplateIds.has(tpl.id) || installedTemplateIds.has(tpl.defaultWidgetId);
               return (
-                <button
+                <div
                   key={tpl.id}
-                  type="button"
                   className={`canvas-template-card ${isMounted ? 'is-mounted' : ''}`}
-                  disabled={installingId === tpl.id}
-                  onClick={() => void handleInstallTemplate(tpl.id)}
+                  role="button"
+                  tabIndex={0}
+                  aria-disabled={installingId === tpl.id}
+                  onClick={() => {
+                    if (installingId !== tpl.id) void handleInstallTemplate(tpl.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.key === 'Enter' || e.key === ' ') && installingId !== tpl.id) {
+                      e.preventDefault();
+                      void handleInstallTemplate(tpl.id);
+                    }
+                  }}
                 >
                   <div className="canvas-template-card-head">
                     <span className="canvas-template-card-icon">
                       {renderTemplateIcon(tpl.icon)}
                     </span>
                     <span className="canvas-template-card-title">{tpl.title}</span>
+                    {tpl.isCustomTemplate && (
+                      <span
+                        className="canvas-template-badge"
+                        style={{ color: 'var(--accent)', borderColor: 'rgba(240, 177, 60, 0.4)' }}
+                      >
+                        自定义
+                      </span>
+                    )}
                     {isMounted && <span className="canvas-template-badge">已挂载</span>}
+                    {tpl.isCustomTemplate && !isReadOnly && (
+                      <button
+                        type="button"
+                        className="btn-text"
+                        style={{ marginLeft: 'auto', padding: 2 }}
+                        disabled={deletingTemplateId === tpl.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteCustomTemplate(tpl.id, tpl.title);
+                        }}
+                        title={`删除自定义模板「${tpl.title}」`}
+                        aria-label={`删除自定义模板 ${tpl.title}`}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
                   </div>
                   <span className="canvas-template-card-desc">{tpl.description}</span>
-                </button>
+                </div>
               );
             })}
           </div>
         </div>
       )}
 
-      {/* Dynamic Programmable Tab Bar — every registered widget is directly a tab! */}
-      {widgets.length > 0 && (
-        <div className="canvas-tabs" role="tablist" aria-label="已注册自定义画布标签页">
-          {widgets.map((w) => {
-            const isActive = w.id === activeWidget?.id;
-            return (
-              <div
-                key={w.id}
-                className={`canvas-tab-item ${isActive ? 'is-active' : ''}`}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  className="canvas-tab"
-                  aria-selected={isActive}
-                  onClick={() => void canvasVM.selectWidget(w.id)}
-                  title={`${w.title} (widgets/${w.id}.html)`}
-                >
-                  {w.title}
-                </button>
-                {!isReadOnly && (
-                  <button
-                    type="button"
-                    className="canvas-tab-close"
-                    aria-label={`关闭画布标签 ${w.title}`}
-                    title={`关闭并移除「${w.title}」`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void canvasVM.deleteWidget(w.id);
-                    }}
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
-          {!isReadOnly && (
+      {/* Optional World Sandbox Tab (only when explicitly enabled by backend) + Dynamic Programmable Widget Tabs */}
+      <div className="canvas-tabs" role="tablist" aria-label="画布标签页">
+        {hasWorldBox && (
+          <div className={`canvas-tab-item canvas-tab-builtin ${isWorldBoxActive ? 'is-active' : ''}`}>
             <button
               type="button"
-              className="canvas-tab-add"
-              onClick={() => setPickerOpen((v) => !v)}
-              title="添加预制模板或新建自定义画布标签页"
-              aria-label="添加画布标签页"
+              role="tab"
+              className="canvas-tab canvas-tab-world"
+              aria-selected={isWorldBoxActive}
+              onClick={() => canvasVM.setActiveTab(WORLD_BOX_TAB_ID)}
+              title="WorldBox 活世界沙盘（实时生态与战争迷雾）"
             >
-              <Plus size={14} />
+              <Globe size={13} />
+              <span>世界沙盘</span>
+              {isWorldBoxConnected && (
+                <span
+                  className="canvas-tab-live-dot"
+                  title="已连接本机 WorldBox 实机"
+                  aria-label="已连接 WorldBox"
+                />
+              )}
             </button>
-          )}
-        </div>
-      )}
+          </div>
+        )}
 
-      {/* Main Canvas Body: Completely Blank Programmable Area OR Active Registered Widget Tab */}
-      {!activeWidget ? (
+        {widgets.map((w) => {
+          const isActive = !isWorldBoxActive && w.id === activeWidget?.id;
+          return (
+            <div
+              key={w.id}
+              className={`canvas-tab-item ${isActive ? 'is-active' : ''}`}
+            >
+              <button
+                type="button"
+                role="tab"
+                className="canvas-tab"
+                aria-selected={isActive}
+                onClick={() => void canvasVM.selectWidget(w.id)}
+                title={`${w.title} (widgets/${w.id}.html)`}
+              >
+                {w.title}
+              </button>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  className="canvas-tab-close"
+                  aria-label={`关闭画布标签 ${w.title}`}
+                  title={`关闭并移除「${w.title}」`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void canvasVM.deleteWidget(w.id);
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          );
+        })}
+        {!isReadOnly && (
+          <button
+            type="button"
+            className="canvas-tab-add"
+            onClick={() => setPickerOpen((v) => !v)}
+            title="添加预制模板或新建自定义画布标签页"
+            aria-label="添加画布标签页"
+          >
+            <Plus size={14} />
+          </button>
+        )}
+      </div>
+
+      {/* Main Canvas Body: Native WorldBox Sandbox, Blank Stage, OR Active Registered Widget Tab */}
+      {isWorldBoxActive ? (
+        <WorldBoxPanel />
+      ) : !activeWidget ? (
         <div className="pane-scroll">
           <div className="canvas-blank-stage">
             <div className="canvas-blank-hero">
@@ -627,6 +810,14 @@ export const CanvasPane: React.FC = () => {
                           {renderTemplateIcon(tpl.icon)}
                         </span>
                         <span className="canvas-template-card-title">{tpl.title}</span>
+                        {tpl.isCustomTemplate && (
+                          <span
+                            className="canvas-template-badge"
+                            style={{ color: 'var(--accent)', borderColor: 'rgba(240, 177, 60, 0.4)' }}
+                          >
+                            自定义
+                          </span>
+                        )}
                       </div>
                       <span className="canvas-template-card-desc">{tpl.description}</span>
                     </button>
@@ -653,19 +844,31 @@ export const CanvasPane: React.FC = () => {
                 同步
               </button>
               {!isReadOnly && (
-                <button
-                  type="button"
-                  className={`btn-text ${codeEditorOpen ? 'bridge-link' : ''}`}
-                  onClick={() => {
-                    setCodeDraft(activeWidget.html);
-                    setTitleDraft(activeWidget.title);
-                    setCodeEditorOpen((v) => !v);
-                  }}
-                  title="查看或直接编辑该标签页的 HTML/JS 源码（保存即落盘热重载）"
-                >
-                  <Code2 size={12} />
-                  {codeEditorOpen ? '返回视图' : '源码'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn-text"
+                    disabled={savingTemplate}
+                    onClick={() => void handleSaveAsTemplate()}
+                    title="将当前自定义画布收藏为跨战役模板，方便在其它团中一键复用"
+                  >
+                    <BookmarkPlus size={12} />
+                    {savingTemplate ? '收藏中…' : '收藏为模板'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-text ${codeEditorOpen ? 'bridge-link' : ''}`}
+                    onClick={() => {
+                      setCodeDraft(activeWidget.html);
+                      setTitleDraft(activeWidget.title);
+                      setCodeEditorOpen((v) => !v);
+                    }}
+                    title="查看或直接编辑该标签页的 HTML/JS 源码（保存即落盘热重载）"
+                  >
+                    <Code2 size={12} />
+                    {codeEditorOpen ? '返回视图' : '源码'}
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -678,6 +881,39 @@ export const CanvasPane: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {widgetRuntimeError && widgetRuntimeError.widgetId === activeWidget.id && (
+            <div className="lg-widget-heal-banner" role="alert">
+              <div className="lg-widget-heal-banner-copy">
+                <strong>画布脚本运行异常</strong>
+                <span title={widgetRuntimeError.stack || widgetRuntimeError.message}>
+                  {widgetRuntimeError.message}
+                  {widgetRuntimeError.line ? `（第 ${widgetRuntimeError.line} 行）` : ''}
+                </span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                {!isReadOnly && (
+                  <button
+                    type="button"
+                    className="btn-primary lg-heal-btn"
+                    disabled={healingWidget}
+                    onClick={() => void handleHealActiveWidget()}
+                  >
+                    <Wrench size={12} />
+                    {healingWidget ? '派发中…' : '让 KP 自动修复'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => setWidgetRuntimeError(null)}
+                  aria-label="关闭报错提示"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+          )}
 
           {codeEditorOpen ? (
             <div className="canvas-code-editor">

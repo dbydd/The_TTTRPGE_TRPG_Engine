@@ -1,6 +1,7 @@
 import type { ObservableStore } from '../mvvm/observableStore';
 import {
   applyAgentLiveTraceEvent,
+  applyLiveTextStreamEvent,
   applyServerPayload,
   type AppModelState,
 } from '../models/appStore';
@@ -24,6 +25,8 @@ export interface WorkspaceViewModel {
   closeExport: () => void;
   openRoster: () => void;
   closeRoster: () => void;
+  openQuickStart: () => void;
+  closeQuickStart: () => void;
   closeModals: () => void;
   inspectPuppet: (puppetId: string | null) => void;
   inspectAgent: (agentId: string | null) => void;
@@ -121,6 +124,10 @@ export function createWorkspaceViewModel(
       (status) => {
         if (!active || initGeneration !== myGen) return;
         store.setState({ realtimeStatus: status });
+      },
+      (streamEvent, projectId) => {
+        if (!active || initGeneration !== myGen) return;
+        applyLiveTextStreamEvent(store, streamEvent, projectId);
       }
     );
     unsubscribeRealtime = unsub;
@@ -208,6 +215,8 @@ export function createWorkspaceViewModel(
   const closeExport = (): void => store.setState({ exportOpen: false });
   const openRoster = (): void => store.setState({ rosterOpen: true });
   const closeRoster = (): void => store.setState({ rosterOpen: false });
+  const openQuickStart = (): void => store.setState({ quickStartOpen: true });
+  const closeQuickStart = (): void => store.setState({ quickStartOpen: false });
 
   const closeModals = (): void => {
     store.setState({
@@ -215,6 +224,7 @@ export function createWorkspaceViewModel(
       assetsOpen: false,
       exportOpen: false,
       rosterOpen: false,
+      quickStartOpen: false,
       inspectedPromptEntry: null,
       inspectedPuppetId: null,
       inspectedAgentId: null,
@@ -290,6 +300,8 @@ export function createWorkspaceViewModel(
     closeExport,
     openRoster,
     closeRoster,
+    openQuickStart,
+    closeQuickStart,
     closeModals,
     inspectPuppet,
     inspectAgent,

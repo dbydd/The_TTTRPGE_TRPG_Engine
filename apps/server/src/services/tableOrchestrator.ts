@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { shouldUseAcpForAgent } from '../acp';
 import type { ProjectStore } from '../db/projectManager';
 import { evaluateAndJudgeCheck } from '../engine/dice';
 import {
@@ -53,6 +54,7 @@ export interface ExecuteSingleAgentTurnParams {
 
 export class TableOrchestrator {
   readonly freeChatStopRequested = new Set<string>();
+  readonly humanPreemptUntil = new Map<string, number>();
   private readonly realtime: RealtimeHub;
   private readonly stickers: StickerService;
   private readonly piPuppetHub: PiPuppetHub;
@@ -75,6 +77,34 @@ export class TableOrchestrator {
     if (projectId) {
       void this.campaignDirector?.popByKind(projectId, 'free_chat', channelId, 'user_stop');
     }
+  }
+
+  /**
+   * Records a short human typing preemption window and immediately asks any running
+   * autonomous free-chat or cascade relay on `channelId` to yield the floor cleanly.
+   */
+  preemptChannel(projectId: string, channelId: string, durationMs = 8000): number {
+    const key = `${projectId}:${channelId}`;
+    const clampedMs = Math.max(1000, Math.min(30000, Math.round(durationMs)));
+    const until = Date.now() + clampedMs;
+    this.humanPreemptUntil.set(key, until);
+    this.requestStopFreeChat(key);
+    return until;
+  }
+
+  clearHumanPreempt(projectId: string, channelId: string): void {
+    this.humanPreemptUntil.delete(`${projectId}:${channelId}`);
+  }
+
+  isHumanPreempted(projectId: string, channelId: string): boolean {
+    const key = `${projectId}:${channelId}`;
+    const until = this.humanPreemptUntil.get(key);
+    if (!until) return false;
+    if (Date.now() >= until) {
+      this.humanPreemptUntil.delete(key);
+      return false;
+    }
+    return true;
   }
 
   async executeSingleAgentTurn(
@@ -666,7 +696,7 @@ export class TableOrchestrator {
         const liveChBefore = latestCampBefore.channels.find((c) => c.id === channelObj.id) || channelObj;
         const liveResp = latestCampBefore.agents.find((a) => a.id === responder.id) || responder;
 
-        if (liveResp.llmConfig.mode === 'demo') {
+        if (liveResp.llmConfig.mode === 'demo' && !shouldUseAcpForAgent(liveResp, latestCampBefore)) {
           const { message } = await this.executeSingleAgentTurn({
             store,
             camp: latestCampBefore,
@@ -740,6 +770,9 @@ export class TableOrchestrator {
       //    If KP pushed a `pending_check` frame in wave 1, `shouldYieldFrame` immediately pauses
       //    outer cascade waves so the floor cleanly returns to the player!
       for (let depth = 0; depth < maxCascade && lastWavePosted.length > 0; depth++) {
+        if (this.isHumanPreempted(camp.id, channelObj.id)) {
+          break;
+        }
         if (cascadeFrame && this.campaignDirector) {
           const gate = await this.campaignDirector.shouldYieldFrame(camp.id, cascadeFrame.id, {
             step: depth + 1,
@@ -799,7 +832,12 @@ export class TableOrchestrator {
 
     try {
       for (let turnIdx = 1; turnIdx <= maxTurns; turnIdx++) {
-        if (this.freeChatStopRequested.has(stopKey)) break;
+        if (
+          this.freeChatStopRequested.has(stopKey) ||
+          this.isHumanPreempted(camp.id, channelObj.id)
+        ) {
+          break;
+        }
         if (freeFrame && this.campaignDirector?.isFrameAborted(freeFrame.id)) break;
 
         const liveCamp = store.load();
@@ -831,6 +869,12 @@ export class TableOrchestrator {
           nextResponder = candidates[(turnIdx - 1) % candidates.length] || eligibleAll[0];
         }
 
+        if (
+          this.freeChatStopRequested.has(stopKey) ||
+          this.isHumanPreempted(camp.id, channelObj.id)
+        ) {
+          break;
+        }
         if (freeFrame) {
           this.campaignDirector?.advanceFrame(camp.id, freeFrame.id, {
             step: turnIdx,
@@ -838,7 +882,7 @@ export class TableOrchestrator {
           });
         }
 
-        if (nextResponder.llmConfig.mode === 'demo') {
+        if (nextResponder.llmConfig.mode === 'demo' && !shouldUseAcpForAgent(nextResponder, liveCamp)) {
           const { message, endAutonomousChat } = await this.executeSingleAgentTurn({
             store,
             camp: liveCamp,

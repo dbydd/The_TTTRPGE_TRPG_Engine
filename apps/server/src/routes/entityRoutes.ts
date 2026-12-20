@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeAcpArgs } from '../acp';
 import { normalizeMapBoard } from '../db/projectManager';
 import {
   listPuppetContextFiles,
@@ -27,7 +28,13 @@ import {
   parseSillyTavernPngCard,
   parseSillyTavernWorldInfo,
 } from '../engine/sillytavern';
-import { findWidgetTemplate, listWidgetTemplateMetas } from '../engine/widgetTemplates';
+import {
+  deleteCustomWidgetTemplate,
+  findWidgetTemplate,
+  listWidgetTemplateMetas,
+  resolveCustomWidgetTemplatesDir,
+  saveCustomWidgetTemplate,
+} from '../engine/widgetTemplates';
 import { jsonResponse, safeExtFromMime } from '../http/responses';
 import {
   buildDefaultAvatarSvg,
@@ -86,6 +93,16 @@ export async function handleEntityRoutes(
     const name = typeof body.name === 'string' ? body.name.trim() : '';
     if (!name) return jsonResponse({ error: '请填写玩家昵称' }, 400);
     const id = `pl-${Date.now().toString(36)}`;
+    const newAgentMode: AgentLLMConfig['mode'] =
+      camp.modelConfig.agentMode === 'acp_live'
+        ? 'acp_live'
+        : camp.modelConfig.agentMode === 'pi_cli_live'
+          ? 'pi_cli_live'
+          : 'openai_live';
+    const newAgentModelLabel =
+      newAgentMode === 'acp_live'
+        ? `acp_live · ${camp.modelConfig.acpModel || camp.modelConfig.acpCommand || 'omp'}`
+        : `${newAgentMode} · ${camp.modelConfig.agentModel}`;
     const newAgent: PiAgentProfile = {
       id,
       name,
@@ -99,13 +116,25 @@ export async function handleEntityRoutes(
       boundPuppetId: '',
       boundPuppetName: UNBOUND_PUPPET_NAME,
       archetype: body.archetype?.trim() || '自由探索型玩家',
-      model: `openai_live · ${camp.modelConfig.agentModel}`,
+      model: newAgentModelLabel,
       llmConfig: {
-        mode: camp.modelConfig.agentMode === 'pi_cli_live' ? 'pi_cli_live' : 'openai_live',
+        mode: newAgentMode,
+        ...(newAgentMode === 'acp_live' && camp.modelConfig.acpCommand
+          ? { acpCommand: camp.modelConfig.acpCommand }
+          : {}),
+        ...(newAgentMode === 'acp_live' && camp.modelConfig.acpArgs
+          ? { acpArgs: [...camp.modelConfig.acpArgs] }
+          : {}),
+        ...(newAgentMode === 'acp_live' && camp.modelConfig.acpModeId
+          ? { acpModeId: camp.modelConfig.acpModeId }
+          : {}),
         ...(camp.modelConfig.agentApi ? { api: camp.modelConfig.agentApi } : {}),
         baseUrl: camp.modelConfig.agentBaseUrl,
         apiKey: camp.modelConfig.agentApiKey,
-        model: camp.modelConfig.agentModel,
+        model:
+          newAgentMode === 'acp_live'
+            ? camp.modelConfig.acpModel || ''
+            : camp.modelConfig.agentModel,
         temperature: 0.78,
       },
       allowSelfEdit: true,
@@ -155,19 +184,34 @@ export async function handleEntityRoutes(
     const avatar = body.avatarUrl || buildDefaultAvatarSvg(puppetName, '#44b5ad');
     const defaultOutfitId = `outfit-${id}-default`;
 
+    const isPuppetAcp = camp.modelConfig.puppetRunMode === 'acp';
     const newPuppet: PuppetCard = {
       id,
       name: puppetName,
       roleType: body.roleType || 'npc',
       ownerPlayerId: owner?.id || 'kp-core',
       ownerDisplayName: owner?.name || 'KP',
-      modelLabel: `Live · ${camp.modelConfig.puppetModel}`,
+      modelLabel: isPuppetAcp
+        ? `ACP · ${camp.modelConfig.puppetAcpModel || camp.modelConfig.puppetAcpCommand || camp.modelConfig.acpCommand || 'omp'}`
+        : `Live · ${camp.modelConfig.puppetModel}`,
       llmConfig: {
         liveEnabled: camp.modelConfig.puppetLiveEnabled,
+        ...(camp.modelConfig.puppetRunMode ? { runMode: camp.modelConfig.puppetRunMode } : {}),
+        ...(isPuppetAcp && camp.modelConfig.puppetAcpCommand
+          ? { acpCommand: camp.modelConfig.puppetAcpCommand }
+          : {}),
+        ...(isPuppetAcp && camp.modelConfig.puppetAcpArgs
+          ? { acpArgs: [...camp.modelConfig.puppetAcpArgs] }
+          : {}),
+        ...(isPuppetAcp && camp.modelConfig.puppetAcpModeId
+          ? { acpModeId: camp.modelConfig.puppetAcpModeId }
+          : {}),
         ...(camp.modelConfig.puppetApi ? { api: camp.modelConfig.puppetApi } : {}),
         baseUrl: camp.modelConfig.puppetBaseUrl,
         apiKey: camp.modelConfig.puppetApiKey,
-        model: camp.modelConfig.puppetModel,
+        model: isPuppetAcp
+          ? camp.modelConfig.puppetAcpModel || ''
+          : camp.modelConfig.puppetModel,
         temperature: 0.8,
       },
       titleLine: body.titleLine?.trim() || '自定义角色人偶',
@@ -232,8 +276,18 @@ export async function handleEntityRoutes(
       if (!saved.ok) return jsonResponse({ error: saved.error }, 400);
       if (saved.scope === 'all_puppets') {
         ctx.piPuppetHub.disposeProject(camp.id);
+        for (const p of camp.puppets) {
+          await ctx.acpHub?.disposeParticipant(camp.id, 'puppet', p.id, {
+            clearPersistedSession: true,
+            projectDir: store.getProjectDir(),
+          });
+        }
       } else {
         ctx.piPuppetHub.disposePuppet(camp.id, puppet.id);
+        await ctx.acpHub?.disposeParticipant(camp.id, 'puppet', puppet.id, {
+          clearPersistedSession: true,
+          projectDir: store.getProjectDir(),
+        });
       }
       const files = listPuppetContextFiles(store.getProjectDir(), puppet, camp);
       return jsonResponse({
@@ -286,6 +340,23 @@ export async function handleEntityRoutes(
     if (!agent) return jsonResponse({ error: '未找到玩家实例' }, 404);
     if (body.llmConfig) {
       agent.llmConfig = { ...agent.llmConfig, ...body.llmConfig };
+      if ('acpCommand' in body.llmConfig) {
+        const clean =
+          typeof body.llmConfig.acpCommand === 'string' ? body.llmConfig.acpCommand.trim() : '';
+        if (clean) agent.llmConfig.acpCommand = clean;
+        else delete agent.llmConfig.acpCommand;
+      }
+      if ('acpArgs' in body.llmConfig) {
+        const parsedArgs = normalizeAcpArgs(body.llmConfig.acpArgs);
+        if (parsedArgs !== undefined) agent.llmConfig.acpArgs = parsedArgs;
+        else delete agent.llmConfig.acpArgs;
+      }
+      if ('acpModeId' in body.llmConfig) {
+        const clean =
+          typeof body.llmConfig.acpModeId === 'string' ? body.llmConfig.acpModeId.trim() : '';
+        if (clean) agent.llmConfig.acpModeId = clean;
+        else delete agent.llmConfig.acpModeId;
+      }
       if (agent.llmConfig.api !== undefined && !isValidModelProtocol(agent.llmConfig.api)) {
         delete agent.llmConfig.api;
       }
@@ -295,7 +366,11 @@ export async function handleEntityRoutes(
       ) {
         delete agent.llmConfig.fallbackApi;
       }
-      agent.model = `${agent.llmConfig.mode} · ${agent.llmConfig.model}`;
+      const displayModel =
+        agent.llmConfig.mode === 'acp_live'
+          ? agent.llmConfig.model || agent.llmConfig.acpCommand || camp.modelConfig.acpCommand || 'omp'
+          : agent.llmConfig.model;
+      agent.model = `${agent.llmConfig.mode} · ${displayModel}`;
     }
     if (typeof body.allowSelfEdit === 'boolean') agent.allowSelfEdit = body.allowSelfEdit;
     if (Array.isArray(body.plugins)) agent.plugins = body.plugins;
@@ -327,6 +402,13 @@ export async function handleEntityRoutes(
     }
     store.save(camp);
     ctx.piHub.disposeAgent(camp.id, agentId);
+    if (agent.kind !== 'human_pl') {
+      await ctx.acpHub?.disposeParticipant(
+        camp.id,
+        agent.kind === 'kp' ? 'kp' : 'ai_pl',
+        agentId
+      );
+    }
     ctx.realtime.broadcastCampaign(camp);
     return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
   }
@@ -353,8 +435,17 @@ export async function handleEntityRoutes(
 
     if (saved.scope === 'all_agents') {
       ctx.piHub.disposeProject(camp.id);
+      await ctx.acpHub?.disposeProject(camp.id);
     } else if (saved.scope === 'agent') {
       ctx.piHub.disposeAgent(camp.id, agent.id);
+      if (agent.kind !== 'human_pl') {
+        await ctx.acpHub?.disposeParticipant(
+          camp.id,
+          agent.kind === 'kp' ? 'kp' : 'ai_pl',
+          agent.id,
+          { clearPersistedSession: true, projectDir: store.getProjectDir() }
+        );
+      }
     } else {
       store.save(camp);
     }
@@ -486,12 +577,39 @@ export async function handleEntityRoutes(
     if (Array.isArray(body.inventory)) puppet.stateProjection.inventory = body.inventory;
     if (body.llmConfig) {
       puppet.llmConfig = { ...puppet.llmConfig, ...body.llmConfig };
+      if ('runMode' in body.llmConfig) {
+        if (body.llmConfig.runMode === 'acp' || body.llmConfig.runMode === 'llm_api') {
+          puppet.llmConfig.runMode = body.llmConfig.runMode;
+        } else {
+          delete puppet.llmConfig.runMode;
+        }
+      }
+      if ('acpCommand' in body.llmConfig) {
+        const clean =
+          typeof body.llmConfig.acpCommand === 'string' ? body.llmConfig.acpCommand.trim() : '';
+        if (clean) puppet.llmConfig.acpCommand = clean;
+        else delete puppet.llmConfig.acpCommand;
+      }
+      if ('acpArgs' in body.llmConfig) {
+        const parsedArgs = normalizeAcpArgs(body.llmConfig.acpArgs);
+        if (parsedArgs !== undefined) puppet.llmConfig.acpArgs = parsedArgs;
+        else delete puppet.llmConfig.acpArgs;
+      }
+      if ('acpModeId' in body.llmConfig) {
+        const clean =
+          typeof body.llmConfig.acpModeId === 'string' ? body.llmConfig.acpModeId.trim() : '';
+        if (clean) puppet.llmConfig.acpModeId = clean;
+        else delete puppet.llmConfig.acpModeId;
+      }
       if (puppet.llmConfig.api !== undefined && !isValidModelProtocol(puppet.llmConfig.api)) {
         delete puppet.llmConfig.api;
       }
-      puppet.modelLabel = puppet.llmConfig.liveEnabled
-        ? `Live · ${puppet.llmConfig.model}`
-        : puppet.llmConfig.model;
+      puppet.modelLabel =
+        puppet.llmConfig.runMode === 'acp'
+          ? `ACP · ${puppet.llmConfig.model || puppet.llmConfig.acpCommand || camp.modelConfig.puppetAcpCommand || camp.modelConfig.acpCommand || 'omp'}`
+          : puppet.llmConfig.liveEnabled
+            ? `Live · ${puppet.llmConfig.model}`
+            : puppet.llmConfig.model;
     }
     if (
       body.llmConfig ||
@@ -500,6 +618,7 @@ export async function handleEntityRoutes(
       typeof body.actingContract === 'string'
     ) {
       ctx.piPuppetHub.disposePuppet(camp.id, puppet.id);
+      await ctx.acpHub?.disposeParticipant(camp.id, 'puppet', puppet.id);
     }
     store.save(camp);
     ctx.realtime.broadcastCampaign(camp);
@@ -664,12 +783,23 @@ export async function handleEntityRoutes(
 
     const { puppet, embeddedLore } = mapSillyTavernToPuppet(parsed, avatarUrl);
     const camp = store.load();
+    const isImportPuppetAcp = camp.modelConfig.puppetRunMode === 'acp';
     puppet.llmConfig = {
       liveEnabled: camp.modelConfig.puppetLiveEnabled,
+      ...(camp.modelConfig.puppetRunMode ? { runMode: camp.modelConfig.puppetRunMode } : {}),
+      ...(isImportPuppetAcp && camp.modelConfig.puppetAcpCommand
+        ? { acpCommand: camp.modelConfig.puppetAcpCommand }
+        : {}),
+      ...(isImportPuppetAcp && camp.modelConfig.puppetAcpArgs
+        ? { acpArgs: [...camp.modelConfig.puppetAcpArgs] }
+        : {}),
+      ...(isImportPuppetAcp && camp.modelConfig.puppetAcpModeId
+        ? { acpModeId: camp.modelConfig.puppetAcpModeId }
+        : {}),
       ...(camp.modelConfig.puppetApi ? { api: camp.modelConfig.puppetApi } : {}),
       baseUrl: camp.modelConfig.puppetBaseUrl,
       apiKey: camp.modelConfig.puppetApiKey,
-      model: camp.modelConfig.puppetModel,
+      model: isImportPuppetAcp ? camp.modelConfig.puppetAcpModel || '' : camp.modelConfig.puppetModel,
       temperature: 0.8,
     };
     camp.puppets.push(puppet);
@@ -1210,8 +1340,85 @@ export async function handleEntityRoutes(
     return slug || `${fallbackPrefix}-${Date.now().toString(36)}`;
   };
 
-  if (req.method === 'GET' && pathname === '/api/widgets/templates') {
-    return jsonResponse({ templates: listWidgetTemplateMetas() });
+  if (req.method === 'GET' && (pathname === '/api/widgets/templates' || pathname === '/api/widget-templates')) {
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    return jsonResponse({
+      templates: listWidgetTemplateMetas(camp, store.getProjectDir()),
+      templatesDir: resolveCustomWidgetTemplatesDir(camp, store.getProjectDir()),
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/widget-templates') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可保存跨团组件模板' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const body = (await req.json().catch(() => ({}))) as {
+      widgetId?: string;
+      id?: string;
+      title?: string;
+      description?: string;
+      author?: string;
+      html?: string;
+    };
+    const sourceWidget = body.widgetId
+      ? camp.widgets.find((w) => w.id === body.widgetId)
+      : undefined;
+    if (body.widgetId && !sourceWidget) {
+      return jsonResponse({ error: `未找到当前战役中的组件：${body.widgetId}` }, 404);
+    }
+
+    const title = body.title?.trim() || sourceWidget?.title || '';
+    const html = typeof body.html === 'string' && body.html.trim() ? body.html : sourceWidget?.html || '';
+    const description =
+      typeof body.description === 'string' && body.description.trim()
+        ? body.description.trim()
+        : sourceWidget?.description;
+    const author =
+      typeof body.author === 'string' && body.author.trim()
+        ? body.author.trim()
+        : sourceWidget?.author || (viewerRole === 'human_kp' ? 'KP 收藏' : '用户收藏');
+
+    const saved = saveCustomWidgetTemplate(
+      {
+        id: body.id,
+        title,
+        description,
+        author,
+        html,
+      },
+      camp,
+      store.getProjectDir()
+    );
+    if (!saved.ok) {
+      return jsonResponse({ error: saved.error }, saved.status);
+    }
+    return jsonResponse({
+      template: saved.template,
+      templatesDir: saved.templatesDir,
+      templates: listWidgetTemplateMetas(camp, store.getProjectDir()),
+    });
+  }
+
+  const delWidgetTplMatch = pathname.match(/^\/api\/widget-templates\/([^/]+)$/);
+  if (req.method === 'DELETE' && delWidgetTplMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可删除组件模板' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const templateId = decodeURIComponent(delWidgetTplMatch[1]);
+    const deleted = deleteCustomWidgetTemplate(templateId, camp, store.getProjectDir());
+    if (!deleted.ok) {
+      return jsonResponse({ error: deleted.error }, deleted.status);
+    }
+    return jsonResponse({
+      ok: true,
+      deletedId: deleted.deletedId,
+      templates: listWidgetTemplateMetas(camp, store.getProjectDir()),
+    });
   }
 
   if (req.method === 'POST' && pathname === '/api/widgets/install-template') {
@@ -1225,11 +1432,11 @@ export async function handleEntityRoutes(
       title?: string;
       duplicate?: boolean;
     };
-    const tpl = findWidgetTemplate(body.templateId || '');
+    const camp = store.load();
+    const tpl = findWidgetTemplate(body.templateId || '', camp, store.getProjectDir());
     if (!tpl) {
       return jsonResponse({ error: `未找到预制模板：${body.templateId || '(空)'}` }, 404);
     }
-    const camp = store.load();
     const existingByTpl =
       !body.duplicate && !body.widgetId
         ? camp.widgets.find((w) => w.id === tpl.defaultWidgetId || w.templateId === tpl.id)
@@ -1967,6 +2174,94 @@ export async function handleEntityRoutes(
     return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
   }
 
+  const widgetHealMatch = pathname.match(/^\/api\/widgets\/([^/]+)\/heal$/);
+  if (req.method === 'POST' && widgetHealMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可触发动态画布自愈修复' }, 403);
+    }
+    const widgetId = decodeURIComponent(widgetHealMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const widget = camp.widgets.find((w) => w.id === widgetId);
+    if (!widget) {
+      return jsonResponse({ error: `未找到指定画布组件：${widgetId}` }, 404);
+    }
+    const body = (await req.json().catch(() => ({}))) as {
+      error?: string;
+      stack?: string;
+      line?: number;
+    };
+    const errText = typeof body.error === 'string' ? body.error.trim() : '';
+    if (!errText) {
+      return jsonResponse({ error: '请提供捕获到的报错信息 error' }, 400);
+    }
+    const kpAgent = getKpAgent(camp);
+    if (!kpAgent) {
+      return jsonResponse({ error: '当前战役未配置 KP，无法执行组件自愈修复' }, 400);
+    }
+
+    const relHtmlPath = `widgets/${widget.id}.html`;
+    const stackSnippet =
+      typeof body.stack === 'string' && body.stack.trim()
+        ? `\n调用堆栈：\n${body.stack.trim().slice(0, 1500)}`
+        : '';
+    const lineNote =
+      typeof body.line === 'number' && Number.isFinite(body.line)
+        ? `（行号：${Math.round(body.line)}）`
+        : '';
+
+    camp.bridgeLogs.unshift({
+      id: `blog-heal-${Date.now().toString(36)}`,
+      time: nowLabel(),
+      direction: 'widget_to_host',
+      summary: `请求 KP 原地自愈组件「${widget.title}」(${widget.id})：${errText.slice(0, 120)}`,
+    });
+    camp.bridgeLogs = camp.bridgeLogs.slice(0, 40);
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+
+    const healPrompt = [
+      `[动态画布报错自愈请求 · ${relHtmlPath}]`,
+      `右侧动态画布组件「${widget.title}」（widgetId=${widget.id}，源码路径：\`${relHtmlPath}\`）在前端沙箱运行时发生异常${lineNote}：`,
+      `错误信息：${errText.slice(0, 800)}${stackSnippet}`,
+      ``,
+      `【修复要求】`,
+      `1. 请立刻使用 \`read\` 阅读 \`${relHtmlPath}\` 的当前源码，定位导致上述报错的根因；`,
+      `2. 使用 \`edit\` 或 \`write\` 原地修复 \`${relHtmlPath}\`（保持 \`<title>\`、深色主题样式与 \`window.parent.postMessage({ source: 'tttrpge-widget', ... })\` 双向桥接协议完整可用，修复后会由文件监听自动热重载到前端）；`,
+      `3. 修复完成后可简短通过 \`post_table_message(channelId="main", ...)\` 说明已修复的根因。`,
+    ].join('\n');
+
+    const runHeal = async (): Promise<void> => {
+      const liveCamp = store.load();
+      const liveKp = getKpAgent(liveCamp);
+      if (!liveKp || liveKp.llmConfig.mode === 'demo') return;
+      await ctx.piHub.runAgentTurn({
+        projectId: liveCamp.id,
+        agentId: liveKp.id,
+        channelId: 'main',
+        customType: 'widget_auto_heal',
+        content: healPrompt,
+        details: {
+          widgetId: widget.id,
+          filePath: relHtmlPath,
+          error: errText.slice(0, 500),
+          ...(typeof body.line === 'number' && Number.isFinite(body.line)
+            ? { line: Math.round(body.line) }
+            : {}),
+        },
+        forcePostIfUnposted: false,
+      });
+    };
+
+    if (ctx.turns) {
+      void ctx.turns.enqueue(camp.id, `画布自愈 (${widget.title})`, runHeal);
+      return jsonResponse({ queued: true, widgetId: widget.id, filePath: relHtmlPath });
+    }
+
+    await runHeal();
+    return jsonResponse({ queued: true, widgetId: widget.id, filePath: relHtmlPath });
+  }
+
   const widgetItemMatch = pathname.match(/^\/api\/widgets\/([^/]+)$/);
   if (widgetItemMatch) {
     if (viewerRole === 'spectator') {
@@ -2175,6 +2470,13 @@ export async function handleEntityRoutes(
     }
     store.save(camp);
     ctx.piHub.disposeAgent(camp.id, agentId);
+    if (agent.kind !== 'human_pl') {
+      await ctx.acpHub?.disposeParticipant(
+        camp.id,
+        agent.kind === 'kp' ? 'kp' : 'ai_pl',
+        agentId
+      );
+    }
     ctx.realtime.broadcastCampaign(camp);
     return jsonResponse({ campaign: projectCampaignForRole(camp, viewerRole) });
   }

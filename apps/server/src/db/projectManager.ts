@@ -733,7 +733,8 @@ export class ProjectStore {
         ephemeral_direction TEXT,
         triggered_lore_json TEXT NOT NULL,
         model_used TEXT NOT NULL,
-        location TEXT NOT NULL
+        location TEXT NOT NULL,
+        present_puppet_ids_json TEXT
       );
 
       CREATE TABLE IF NOT EXISTS table_messages (
@@ -788,6 +789,7 @@ export class ProjectStore {
       );
     `);
     for (const stmt of [
+      'ALTER TABLE stage_entries ADD COLUMN present_puppet_ids_json TEXT;',
       'ALTER TABLE table_messages ADD COLUMN sticker_json TEXT;',
       'ALTER TABLE table_messages ADD COLUMN images_json TEXT;',
       'ALTER TABLE table_messages ADD COLUMN failed INTEGER DEFAULT 0;',
@@ -973,6 +975,7 @@ export class ProjectStore {
       humanControlMode?: CampaignSnapshot['humanControlMode'];
       diceRuleset?: CampaignSnapshot['diceRuleset'];
       sceneBackdrop?: SceneBackdropConfig | null;
+      presentPuppetIds?: string[] | null;
       puppetOrder?: string[];
       agentOrder?: string[];
       widgetOrder?: string[];
@@ -1082,6 +1085,9 @@ export class ProjectStore {
       triggeredLoreIds: JSON.parse(String(r.triggered_lore_json)) as string[],
       modelUsed: String(r.model_used),
       location: String(r.location),
+      ...(r.present_puppet_ids_json
+        ? { presentPuppetIds: JSON.parse(String(r.present_puppet_ids_json)) as string[] }
+        : {}),
     }));
 
     const tableMessages = (
@@ -1175,6 +1181,9 @@ export class ProjectStore {
           ? meta.diceRuleset
           : 'graded_8tier',
       ...(meta.sceneBackdrop ? { sceneBackdrop: meta.sceneBackdrop } : {}),
+      ...(Array.isArray(meta.presentPuppetIds) && meta.presentPuppetIds.length > 0
+        ? { presentPuppetIds: meta.presentPuppetIds.filter((x): x is string => typeof x === 'string' && x.length > 0) }
+        : {}),
     };
     if (!fs.existsSync(path.join(this.projectDir, SYSTEM_MD_REL))) {
       ensureCampaignContextFiles(this.projectDir, loaded);
@@ -1209,6 +1218,10 @@ export class ProjectStore {
       humanControlMode: snapshot.humanControlMode ?? 'director',
       diceRuleset: snapshot.diceRuleset ?? 'graded_8tier',
       sceneBackdrop: snapshot.sceneBackdrop ?? null,
+      presentPuppetIds:
+        Array.isArray(snapshot.presentPuppetIds) && snapshot.presentPuppetIds.length > 0
+          ? snapshot.presentPuppetIds
+          : null,
       puppetOrder: snapshot.puppets.map((p) => p.id),
       agentOrder: snapshot.agents.map((a) => a.id),
       widgetOrder: snapshot.widgets.map((w) => w.id),
@@ -1271,8 +1284,8 @@ export class ProjectStore {
       this.db.exec('DELETE FROM stage_entries;');
       const insStage = this.db.query(
         `INSERT INTO stage_entries
-         (id, speaker_id, speaker_name, speaker_kind, speaker_avatar_url, outfit_name, owner_note, timestamp, swipes_json, active_swipe, ephemeral_direction, triggered_lore_json, model_used, location)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, speaker_id, speaker_name, speaker_kind, speaker_avatar_url, outfit_name, owner_note, timestamp, swipes_json, active_swipe, ephemeral_direction, triggered_lore_json, model_used, location, present_puppet_ids_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const e of snapshot.stageEntries) {
         insStage.run(
@@ -1289,7 +1302,10 @@ export class ProjectStore {
           e.ephemeralDirection ?? null,
           JSON.stringify(e.triggeredLoreIds),
           e.modelUsed,
-          e.location
+          e.location,
+          e.presentPuppetIds && e.presentPuppetIds.length > 0
+            ? JSON.stringify(e.presentPuppetIds)
+            : null
         );
       }
 
@@ -1398,6 +1414,8 @@ export class ProjectStore {
           if (
             entry.name === '.pi-sessions' ||
             entry.name === '.pi-agent' ||
+            entry.name === '.acp-sessions' ||
+            entry.name === '.acp-session.json' ||
             entry.name === '.DS_Store'
           ) {
             continue;
@@ -1421,6 +1439,7 @@ export class ProjectStore {
     walkDir('handouts', { skipHidden: true });
     walkDir('map', { skipHidden: true });
     walkDir('widgets', { skipHidden: true });
+    walkDir('worldbox', { skipHidden: true });
     walkDir('players', {
       skipHidden: true,
       filter: (rel) => {
@@ -1971,7 +1990,8 @@ export class ProjectStore {
           snap
         );
       } else {
-        // Legacy checkpoint fallback
+        // Legacy checkpoints predate worldbox overlay state.
+        fs.rmSync(path.join(this.projectDir, 'worldbox', 'state.json'), { force: true });
         const ckptRoot = path.join(this.projectDir, '.checkpoints', ckptId);
         if (fs.existsSync(ckptRoot)) {
           const playersDir = path.join(this.projectDir, 'players');
@@ -2036,6 +2056,7 @@ export class ProjectStore {
       'handouts',
       'map',
       'widgets',
+      'worldbox',
       '.checkpoints',
       path.join('.pi', 'hindsight'),
     ]) {
@@ -2167,6 +2188,7 @@ export class ProjectStore {
         'handouts/rules.json',
         'map/zones.json + map/board.json',
         'widgets/*.html + *.meta.json',
+        'worldbox/state.json + worldbox/*.json',
       ],
       sqliteTables: [
         'channels',

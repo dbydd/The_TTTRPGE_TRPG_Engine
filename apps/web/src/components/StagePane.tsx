@@ -1,14 +1,19 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Eye,
   LayoutGrid,
   Loader2,
+  Pencil,
   RotateCw,
+  Scissors,
   Send,
   Sparkles,
   Square,
+  Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -21,8 +26,12 @@ import {
   useAppearanceSelector,
 } from '../viewmodels';
 import { RichMarkdown } from './RichMarkdown';
+import {
+  PaneWindowControls,
+  type DesktopPaneLayoutControl,
+} from './liquid/PaneWindowControls';
 
-export const StagePane: React.FC = () => {
+export const StagePane: React.FC<{ paneLayout?: DesktopPaneLayoutControl }> = ({ paneLayout }) => {
   const stageVM = useStageViewModel();
   const layoutMode = useAppearanceSelector((s) => s.layoutMode);
   const canvasVM = useCanvasViewModel();
@@ -37,15 +46,25 @@ export const StagePane: React.FC = () => {
     stageAutoBeatCount: s.stageAutoBeatCount,
     highlightedStageId: s.highlightedStageId,
     roundNewStageEntryIds: s.roundNewStageEntryIds,
+    activeStageStreams: s.activeStageStreams,
   }));
 
   const [draft, setDraft] = useState('');
   const [kpTargetId, setKpTargetId] = useState<string>('narrator');
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [confirmTruncateId, setConfirmTruncateId] = useState<string | null>(null);
+  const [presencePickerOpen, setPresencePickerOpen] = useState(false);
+  const [presenceDraftIds, setPresenceDraftIds] = useState<string[]>([]);
+  const [savingPresence, setSavingPresence] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamContentRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const campaignId = state.campaign?.id ?? '';
   const entries = state.campaign?.stageEntries ?? [];
+  const activeStreams = Object.values(state.activeStageStreams);
+  const streamTextFootprint = activeStreams.reduce((acc, item) => acc + item.fullText.length, 0);
   const prevLenRef = useRef<number>(entries.length);
   const highlightedStageRef = useRef<string | null>(state.highlightedStageId);
   highlightedStageRef.current = state.highlightedStageId;
@@ -99,18 +118,24 @@ export const StagePane: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [campaignId]);
 
-  // Effect 2: smooth scroll when new stage entries arrive live
+  // Effect 2: smooth scroll when new stage entries arrive or live stream advances
   useEffect(() => {
-    if (entries.length > prevLenRef.current) {
+    if (entries.length > prevLenRef.current || activeStreams.length > 0) {
       const el = scrollRef.current;
       if (el) {
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
+        if (entries.length > prevLenRef.current || nearBottom) {
+          el.scrollTo({
+            top: el.scrollHeight,
+            behavior: activeStreams.length > 0 ? 'auto' : 'smooth',
+          });
+        }
       } else {
         streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }
     }
     prevLenRef.current = entries.length;
-  }, [entries.length]);
+  }, [entries.length, activeStreams.length, streamTextFootprint]);
 
   if (!state.campaign) return null;
 
@@ -157,6 +182,47 @@ export const StagePane: React.FC = () => {
 
   const roundNewStageIds = state.roundNewStageEntryIds;
   const roundNewStageSet = new Set(roundNewStageIds);
+  const isSoloTable = campaign.agents.filter((a) => a.kind === 'human_pl').length <= 1;
+  const presentIds = campaign.presentPuppetIds;
+  const isSplitScene =
+    Array.isArray(presentIds) && presentIds.length > 0 && presentIds.length < puppets.length;
+
+  const openPresencePicker = () => {
+    setPresenceDraftIds(
+      Array.isArray(presentIds) && presentIds.length > 0
+        ? [...presentIds]
+        : puppets.map((p) => p.id)
+    );
+    setPresencePickerOpen((v) => !v);
+  };
+
+  const togglePresenceDraft = (puppetId: string) => {
+    setPresenceDraftIds((prev) =>
+      prev.includes(puppetId) ? prev.filter((id) => id !== puppetId) : [...prev, puppetId]
+    );
+  };
+
+  const applyPresenceSelection = async (nextIds: string[] | null) => {
+    setSavingPresence(true);
+    try {
+      await stageVM.updateScene({ presentPuppetIds: nextIds });
+      setPresencePickerOpen(false);
+    } finally {
+      setSavingPresence(false);
+    }
+  };
+
+  const handleSaveEntryEdit = async (entryId: string) => {
+    if (!editDraft.trim() || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await stageVM.editEntry(entryId, editDraft);
+      setEditingEntryId(null);
+      setEditDraft('');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const jumpToFirstNewStageEntry = () => {
     const firstId = roundNewStageIds[0];
@@ -165,62 +231,89 @@ export const StagePane: React.FC = () => {
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  const isCollapsed = Boolean(paneLayout?.isCollapsed);
+  const isMaximized = Boolean(paneLayout?.isMaximized);
+
   return (
-    <section className="pane pane-stage" aria-label="人偶舞台区">
+    <section
+      className={`pane pane-stage ${isCollapsed ? 'is-collapsed' : ''} ${
+        isMaximized ? 'is-maximized' : ''
+      }`}
+      aria-label="人偶舞台区"
+    >
       <header className="pane-header">
-        <div className="pane-title-group">
-          <h2 className="pane-title">人偶舞台区</h2>
-          {roundNewStageIds.length > 0 && (
-            <div
-              className="round-new-pill is-stage"
-              role="status"
-              aria-label={`当前轮新增 ${roundNewStageIds.length} 段演出`}
+        {isCollapsed ? (
+          <>
+            <PaneWindowControls layout={paneLayout} paneTitle="人偶舞台区" />
+            <h2
+              className="pane-title"
+              onClick={paneLayout?.onToggleCollapse}
+              style={{ cursor: 'pointer' }}
+              title="点击展开人偶舞台区"
             >
-              <button
-                type="button"
-                className="round-new-pill-jump"
-                onClick={jumpToFirstNewStageEntry}
-                title="点击定位到当前轮第一段新演出"
-              >
-                <span className="round-new-dot is-stage" aria-hidden="true" />
-                <span>本轮 +{roundNewStageIds.length}</span>
-              </button>
-              <button
-                type="button"
-                className="round-new-pill-clear"
-                onClick={() => stageVM.clearRoundHighlights()}
-                title="清除本轮新演出高亮"
-                aria-label="清除本轮新演出高亮"
-              >
-                <X size={11} />
-              </button>
-            </div>
-          )}
-        </div>
-        {userRole === 'human_pl' ? (
-          <div className="segmented" role="group" aria-label="人偶操控方式">
-            {(
-              [
-                ['director', '导演'],
-                ['manual', '亲演'],
-                ['auto', '托演'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                className="segmented-item"
-                aria-pressed={controlMode === id}
-                onClick={() => void stageVM.changeControlMode(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+              人偶舞台区
+            </h2>
+          </>
         ) : (
-          <span className="stage-speaker-meta">
-            {userRole === 'human_kp' ? 'KP 旁白与 NPC 调度中' : '观战模式'}
-          </span>
+          <>
+            <div className="pane-title-group">
+              <h2 className="pane-title">人偶舞台区</h2>
+              {roundNewStageIds.length > 0 && (
+                <div
+                  className="round-new-pill is-stage"
+                  role="status"
+                  aria-label={`当前轮新增 ${roundNewStageIds.length} 段演出`}
+                >
+                  <button
+                    type="button"
+                    className="round-new-pill-jump"
+                    onClick={jumpToFirstNewStageEntry}
+                    title="点击定位到当前轮第一段新演出"
+                  >
+                    <span className="round-new-dot is-stage" aria-hidden="true" />
+                    <span>本轮 +{roundNewStageIds.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="round-new-pill-clear"
+                    onClick={() => stageVM.clearRoundHighlights()}
+                    title="清除本轮新演出高亮"
+                    aria-label="清除本轮新演出高亮"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {userRole === 'human_pl' ? (
+                <div className="segmented" role="group" aria-label="人偶操控方式">
+                  {(
+                    [
+                      ['director', '导演'],
+                      ['manual', '亲演'],
+                      ['auto', '托演'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className="segmented-item"
+                      aria-pressed={controlMode === id}
+                      onClick={() => void stageVM.changeControlMode(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="stage-speaker-meta">
+                  {userRole === 'human_kp' ? 'KP 旁白与 NPC 调度中' : '观战模式'}
+                </span>
+              )}
+              <PaneWindowControls layout={paneLayout} paneTitle="人偶舞台区" />
+            </div>
+          </>
         )}
       </header>
 
@@ -228,6 +321,30 @@ export const StagePane: React.FC = () => {
         <div className="scene-meta-line">
           <span className="scene-location">{campaign.currentLocation}</span>
           <span className="tabular">{campaign.currentTime}</span>
+          {userRole === 'human_kp' ? (
+            <button
+              type="button"
+              className={`lg-pane-ctrl-btn ${isSplitScene || presencePickerOpen ? 'is-active' : ''}`}
+              onClick={openPresencePicker}
+              title="切换当前舞台分镜的在场分队人偶（不在场的人偶不可见此段演出，防超游隔离）"
+            >
+              <Users size={12} />
+              <span>
+                {isSplitScene
+                  ? `分队隔离中（${presentIds!.length}人在场）`
+                  : '分镜在场：全员'}
+              </span>
+            </button>
+          ) : (
+            isSplitScene && (
+              <span
+                className="lg-stream-badge"
+                title="当前场景处于分队隔离分镜，仅在场角色知晓本段剧情"
+              >
+                分队隔离中（{presentIds!.length}人在场）
+              </span>
+            )
+          )}
           <div className="stage-play-controls" role="group" aria-label="人偶舞台顺演控制">
             {isBusy || stageAutoPlaying ? (
               <button
@@ -273,16 +390,80 @@ export const StagePane: React.FC = () => {
             )}
           </div>
         </div>
+        {userRole === 'human_kp' && presencePickerOpen && (
+          <div
+            className="lg-inline-editor"
+            style={{ marginTop: 6 }}
+            role="region"
+            aria-label="分镜在场人偶选择"
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span className="stage-speaker-meta" style={{ color: 'var(--text-primary)' }}>
+                勾选当前场景在场人偶（分队隔离防超游）：
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  disabled={savingPresence}
+                  onClick={() => void applyPresenceSelection(null)}
+                >
+                  恢复全员在场
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={savingPresence || presenceDraftIds.length === 0}
+                  onClick={() =>
+                    void applyPresenceSelection(
+                      presenceDraftIds.length >= puppets.length ? null : presenceDraftIds
+                    )
+                  }
+                >
+                  <Check size={12} />
+                  {savingPresence ? '更新中...' : '应用分镜'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={() => setPresencePickerOpen(false)}
+                  aria-label="关闭分镜选择"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div className="lg-skill-chips">
+              {puppets.map((p) => {
+                const checked = presenceDraftIds.includes(p.id);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`lg-skill-chip ${checked ? 'is-active' : ''}`}
+                    aria-pressed={checked}
+                    onClick={() => togglePresenceDraft(p.id)}
+                  >
+                    <span>{p.name}</span>
+                    {checked && <Check size={11} />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div className="puppet-cast-bar" aria-label="在场人偶列表">
           {puppets.map((p) => {
             const isMine = p.id === view.myPuppet?.id;
+            const isAbsent = isSplitScene && !presentIds!.includes(p.id);
             return (
               <button
                 key={p.id}
                 type="button"
                 className={`cast-link ${isMine ? 'is-mine' : ''}`}
+                style={isAbsent ? { opacity: 0.42 } : undefined}
                 onClick={() => workspaceVM.inspectPuppet(p.id)}
-                title={`配置 ${p.name} 的三视图、换装、数据与独立模型`}
+                title={`${isAbsent ? '【当前分镜未在场】' : ''}配置 ${p.name} 的三视图、换装、数据与独立模型`}
               >
                 <img
                   className={`avatar-img avatar-xs ${isMine ? 'avatar-working-ring' : ''}`}
@@ -375,12 +556,46 @@ export const StagePane: React.FC = () => {
                         </div>
                       )}
 
-                    <RichMarkdown
-                      content={activeText}
-                      variant="stage"
-                      assets={campaign.assets}
-                      className="stage-prose"
-                    />
+                    {editingEntryId === entry.id ? (
+                      <div className="lg-inline-editor">
+                        <textarea
+                          value={editDraft}
+                          onChange={(e) => setEditDraft(e.target.value)}
+                          rows={4}
+                          aria-label="编辑当前舞台演出文本"
+                          autoFocus
+                        />
+                        <div className="lg-inline-editor-actions">
+                          <button
+                            type="button"
+                            className="btn-quiet"
+                            disabled={savingEdit}
+                            onClick={() => {
+                              setEditingEntryId(null);
+                              setEditDraft('');
+                            }}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={savingEdit || !editDraft.trim()}
+                            onClick={() => void handleSaveEntryEdit(entry.id)}
+                          >
+                            <Check size={13} />
+                            {savingEdit ? '保存中...' : '保存修改'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <RichMarkdown
+                        content={activeText}
+                        variant="stage"
+                        assets={campaign.assets}
+                        className="stage-prose"
+                      />
+                    )}
 
                     <div className="stage-entry-foot">
                       <span className="stage-speaker-meta">
@@ -421,6 +636,65 @@ export const StagePane: React.FC = () => {
                             重演
                           </button>
                         )}
+                        {userRole !== 'spectator' &&
+                          (userRole === 'human_kp' ||
+                            entry.speakerId === view.myPuppet?.id ||
+                            entry.modelUsed === 'Human Manual IC') && (
+                            <span className="lg-msg-actions" role="group" aria-label="演出微调操作">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingEntryId(entry.id);
+                                  setEditDraft(activeText);
+                                  setConfirmTruncateId(null);
+                                }}
+                                title="行内微调当前舞台演出文本"
+                              >
+                                <Pencil size={11} />
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="is-danger"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setConfirmTruncateId(null);
+                                  void stageVM.deleteEntry(entry.id, 'single');
+                                }}
+                                title="删除这一条演出"
+                              >
+                                <Trash2 size={11} />
+                                删除
+                              </button>
+                              {(userRole === 'human_kp' || isSoloTable) &&
+                                (confirmTruncateId === entry.id ? (
+                                  <button
+                                    type="button"
+                                    className="is-danger"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      setConfirmTruncateId(null);
+                                      void stageVM.deleteEntry(entry.id, 'truncate');
+                                    }}
+                                    title="再次点击确认删除此条及之后所有舞台演出"
+                                  >
+                                    <Scissors size={11} />
+                                    确认截断?
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="is-danger"
+                                    disabled={isBusy}
+                                    onClick={() => setConfirmTruncateId(entry.id)}
+                                    title="从此条起截断并删除后续所有演出（需二次点击确认）"
+                                  >
+                                    <Scissors size={11} />
+                                    从此截断
+                                  </button>
+                                ))}
+                            </span>
+                          )}
                         {campaign.widgets.length > 0 && userRole !== 'spectator' && (
                           <button
                             type="button"
@@ -456,6 +730,51 @@ export const StagePane: React.FC = () => {
                           透视 Prompt
                         </button>
                       </div>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+          {activeStreams.map((stream) => {
+            const puppet = puppets.find((p) => p.id === stream.speakerId);
+            const avatarUrl = stream.speakerAvatarUrl || puppet?.avatarUrl;
+            return (
+              <article
+                key={`stream-${stream.streamId}`}
+                className={`stage-entry is-streaming-entry ${
+                  stream.speakerKind === 'narrator' ? 'is-narrator' : ''
+                }`}
+                aria-live="polite"
+              >
+                <div className="stage-entry-row">
+                  {stream.speakerKind !== 'narrator' && avatarUrl && (
+                    <img
+                      className="avatar-img avatar-md avatar-working-ring"
+                      src={avatarUrl}
+                      alt={stream.speakerName}
+                    />
+                  )}
+                  <div className="stage-entry-main">
+                    <div className="stage-entry-head">
+                      <div className="stage-speaker-group">
+                        <span className="stage-speaker">{stream.speakerName}</span>
+                        <span className="lg-stream-badge">实时生成中</span>
+                      </div>
+                      <span className="stage-speaker-meta tabular">{stream.timestamp}</span>
+                    </div>
+                    <div className="stage-prose-streaming">
+                      {stream.fullText ? (
+                        <RichMarkdown
+                          content={stream.fullText}
+                          variant="stage"
+                          assets={campaign.assets}
+                          className="stage-prose"
+                        />
+                      ) : (
+                        <span className="stage-speaker-meta">正在构思台词与动作…</span>
+                      )}
+                      <span className="lg-stream-caret" aria-hidden="true" />
                     </div>
                   </div>
                 </div>

@@ -13,8 +13,20 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import {
+  resolvePuppetAcpConfig,
+  shouldUseAcpForPuppet,
+  type AcpSessionHub,
+  type TrpgMcpToolDefinition,
+} from '../acp';
 import type { ProjectStore } from '../db/projectManager';
-import type { CampaignSnapshot, LoreEntry, PuppetCard, StageEntry } from '../types';
+import type {
+  CampaignSnapshot,
+  LiveTextStreamEvent,
+  LoreEntry,
+  PuppetCard,
+  StageEntry,
+} from '../types';
 import {
   loadPuppetStablePrefixFiles,
   type StablePrefixBundle,
@@ -40,6 +52,14 @@ import { auditPuppetPerformance, selectSemanticLore } from './systemOne';
 export interface PiPuppetHostCallbacks {
   getStore: (projectId?: string) => ProjectStore;
   loadCampaign: (projectId: string) => CampaignSnapshot;
+  onStageStream?: (camp: CampaignSnapshot, event: LiveTextStreamEvent) => void;
+  acpHub?: AcpSessionHub;
+  getMcpUrlBase?: () => string;
+}
+
+function isPuppetPresentInStageEntry(entry: StageEntry, puppetId: string): boolean {
+  if (!entry.presentPuppetIds || entry.presentPuppetIds.length === 0) return true;
+  return entry.presentPuppetIds.includes(puppetId);
 }
 
 interface PuppetHookSnapshot {
@@ -273,6 +293,7 @@ function sanitizeStageOutput(raw: string, puppetName: string): string {
 export class PiPuppetHub {
   private sessions = new Map<string, ManagedPuppetSession>();
   private creating = new Map<string, Promise<ManagedPuppetSession>>();
+  private acpSeenStageIds = new Map<string, Set<string>>();
   private host: PiPuppetHostCallbacks;
 
   constructor(host: PiPuppetHostCallbacks) {
@@ -296,6 +317,18 @@ export class PiPuppetHub {
         this.sessions.delete(k);
       }
     }
+    for (const k of this.acpSeenStageIds.keys()) {
+      if (k.startsWith(`${projectId}:`)) {
+        this.acpSeenStageIds.delete(k);
+      }
+    }
+    if (this.host.acpHub) {
+      for (const s of this.host.acpHub.listActiveSessions()) {
+        if (s.projectId === projectId && s.participantKind === 'puppet') {
+          void this.host.acpHub.disposeParticipant(projectId, 'puppet', s.participantId);
+        }
+      }
+    }
   }
 
   disposePuppet(projectId: string, puppetId: string): void {
@@ -310,6 +343,10 @@ export class PiPuppetHub {
         // ignore
       }
       this.sessions.delete(k);
+    }
+    this.acpSeenStageIds.delete(k);
+    if (this.host.acpHub) {
+      void this.host.acpHub.disposeParticipant(projectId, 'puppet', puppetId);
     }
   }
 
@@ -367,6 +404,7 @@ export class PiPuppetHub {
           const matches = camp.stageEntries
             .map((e, idx) => ({ e, idx, text: e.swipes[e.activeSwipe] || '' }))
             .filter(({ e, text }) => {
+              if (!isPuppetPresentInStageEntry(e, puppetId)) return false;
               if (!q) return true;
               const hay = `${e.speakerName} ${e.location} ${e.outfitName || ''} ${text}`.toLowerCase();
               return hay.includes(q);
@@ -406,12 +444,15 @@ export class PiPuppetHub {
         execute: async (_id, params) => {
           record('read_stage_window');
           const camp = this.host.loadCampaign(projectId);
+          const visibleEntries = camp.stageEntries.filter((e) =>
+            isPuppetPresentInStageEntry(e, puppetId)
+          );
           const start = Math.max(0, Math.floor(params.fromIndex));
           const count = Math.max(1, Math.min(12, Math.round(params.count || 5)));
-          const slice = camp.stageEntries.slice(start, start + count);
+          const slice = visibleEntries.slice(start, start + count);
           if (slice.length === 0) {
             return {
-              content: [{ type: 'text', text: `序号 ${start} 超出范围（当前舞台共有 0~${Math.max(0, camp.stageEntries.length - 1)} 条）。` }],
+              content: [{ type: 'text', text: `序号 ${start} 超出范围（当前舞台共有 0~${Math.max(0, visibleEntries.length - 1)} 条你亲历的记录）。` }],
               details: { count: 0 } as Record<string, unknown>,
             };
           }
@@ -423,7 +464,7 @@ export class PiPuppetHub {
             .join('\n\n---\n\n');
           return {
             content: [{ type: 'text', text: out }],
-            details: { start, count: slice.length, total: camp.stageEntries.length } as Record<string, unknown>,
+            details: { start, count: slice.length, total: visibleEntries.length } as Record<string, unknown>,
           };
         },
       }),
@@ -767,25 +808,35 @@ export class PiPuppetHub {
     };
     managedRef.current = managed;
 
-    // One-time cold-start hydration of existing stage entries when the .jsonl is brand-new
+    // One-time cold-start hydration of existing stage entries visible to this puppet when the .jsonl is brand-new
     if (session.messages.length === 0 && camp.stageEntries.length > 0) {
-      const priorText = camp.stageEntries
-        .map(
-          (e, idx) =>
-            `[#${idx} · ${e.timestamp} · ${e.location}] ${e.speakerName}${e.outfitName ? ` (${e.outfitName})` : ''}：\n${e.swipes[e.activeSwipe]}`
-        )
-        .join('\n\n');
-      const includedIds = camp.stageEntries.map((e) => e.id);
-      await session.sendCustomMessage(
-        {
-          customType: 'puppet_session_bootstrap',
-          content: `[开场舞台记忆初始化 · 仅首次注入一次，后续每幕自动流式同步]\n当前场景：${camp.currentLocation}（${camp.currentTime}）\n\n${priorText}`,
-          display: true,
-          details: { includedStageIds: includedIds },
-        },
-        { triggerTurn: false }
-      );
-      for (const id of includedIds) managed.seenStageIds.add(id);
+      const visibleEntries: StageEntry[] = [];
+      for (const e of camp.stageEntries) {
+        if (isPuppetPresentInStageEntry(e, puppet.id)) {
+          visibleEntries.push(e);
+        } else {
+          managed.seenStageIds.add(e.id);
+        }
+      }
+      if (visibleEntries.length > 0) {
+        const priorText = visibleEntries
+          .map(
+            (e, idx) =>
+              `[#${idx} · ${e.timestamp} · ${e.location}] ${e.speakerName}${e.outfitName ? ` (${e.outfitName})` : ''}：\n${e.swipes[e.activeSwipe]}`
+          )
+          .join('\n\n');
+        const includedIds = visibleEntries.map((e) => e.id);
+        await session.sendCustomMessage(
+          {
+            customType: 'puppet_session_bootstrap',
+            content: `[开场舞台记忆初始化 · 仅首次注入一次，后续每幕自动流式同步]\n当前场景：${camp.currentLocation}（${camp.currentTime}）\n\n${priorText}`,
+            display: true,
+            details: { includedStageIds: includedIds },
+          },
+          { triggerTurn: false }
+        );
+        for (const id of includedIds) managed.seenStageIds.add(id);
+      }
     }
 
     return managed;
@@ -798,7 +849,16 @@ export class PiPuppetHub {
     managed: ManagedPuppetSession,
     camp: CampaignSnapshot
   ): Promise<void> {
-    const unseen = camp.stageEntries.filter((e) => !managed.seenStageIds.has(e.id));
+    const unseen: StageEntry[] = [];
+    for (const e of camp.stageEntries) {
+      if (managed.seenStageIds.has(e.id)) continue;
+      if (!isPuppetPresentInStageEntry(e, managed.puppetId)) {
+        // Strictly shield absent puppets from split-party stage beats they did not witness!
+        managed.seenStageIds.add(e.id);
+        continue;
+      }
+      unseen.push(e);
+    }
     if (unseen.length === 0) return;
 
     if (unseen.length === 1) {
@@ -852,6 +912,10 @@ export class PiPuppetHub {
         managed.seenStageIds.add(entry.id);
         continue;
       }
+      if (!isPuppetPresentInStageEntry(entry, managed.puppetId)) {
+        managed.seenStageIds.add(entry.id);
+        continue;
+      }
       if (managed.seenStageIds.has(entry.id)) continue;
       try {
         await managed.session.sendCustomMessage(
@@ -881,6 +945,7 @@ export class PiPuppetHub {
     const activeText = entry.swipes[entry.activeSwipe] || '';
     for (const managed of this.sessions.values()) {
       if (managed.projectId !== projectId) continue;
+      if (!isPuppetPresentInStageEntry(entry, managed.puppetId)) continue;
       managed.seenStageIds.add(entry.id);
       try {
         await managed.session.sendCustomMessage(
@@ -1004,6 +1069,11 @@ export class PiPuppetHub {
     const activeOutfit =
       puppet.outfits.find((o) => o.id === puppet.activeOutfitId) ?? puppet.outfits[0];
 
+    // Route ACP-enabled puppets through AcpSessionHub with strict puppet isolation (zero host FS/terminal, 3 read-only stage MCP tools)
+    if (this.host.acpHub && shouldUseAcpForPuppet(puppet, camp)) {
+      return this.performPuppetTurnViaAcp(params, activeOutfit);
+    }
+
     const effectiveBaseUrl = puppet.llmConfig?.baseUrl || camp.modelConfig.puppetBaseUrl;
     const effectiveModel = puppet.llmConfig?.model || camp.modelConfig.puppetModel;
     const liveEnabled = puppet.llmConfig?.liveEnabled ?? camp.modelConfig.puppetLiveEnabled;
@@ -1073,16 +1143,86 @@ export class PiPuppetHub {
       managed.recentToolCalls = [];
 
       const runPrompt = async (customType: string, content: string): Promise<{ ok: boolean; text: string; error?: string; modelId: string }> => {
-        await managed.session.sendCustomMessage(
-          {
-            customType,
-            content,
-            display: true,
-            details: { puppetId: puppet.id, location: camp.currentLocation },
-          },
-          { triggerTurn: true, deliverAs: 'followUp' }
-        );
-        await managed.session.waitForIdle();
+        const streamId = `stage-stream-${puppet.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+        const speakerKind: 'pc' | 'npc' = puppet.roleType === 'npc' ? 'npc' : 'pc';
+        const presentIds =
+          camp.presentPuppetIds && camp.presentPuppetIds.length > 0
+            ? [...camp.presentPuppetIds]
+            : undefined;
+        let accumulatedRaw = '';
+        let lastSentText = '';
+        let lastSentAt = 0;
+        let streamedAny = false;
+
+        const emitStream = (fullText: string, done: boolean, delta?: string) => {
+          if (!this.host.onStageStream) return;
+          this.host.onStageStream(camp, {
+            streamType: 'stage',
+            streamId,
+            speakerId: puppet.id,
+            speakerName: puppet.name,
+            speakerKind,
+            speakerAvatarUrl: puppet.avatarUrl,
+            presentPuppetIds: presentIds,
+            delta,
+            fullText,
+            done,
+            timestamp: new Date().toISOString(),
+          });
+        };
+
+        const unsubStream = this.host.onStageStream
+          ? managed.session.subscribe((ev) => {
+              if (ev.type !== 'message_update') return;
+              const ame = ev.assistantMessageEvent;
+              if (!ame) return;
+              if (ame.type === 'text_start') {
+                accumulatedRaw = '';
+                return;
+              }
+              if (ame.type === 'text_delta' && ame.delta) {
+                accumulatedRaw += ame.delta;
+                const cleaned = sanitizeStageOutput(accumulatedRaw, puppet.name);
+                if (!cleaned || cleaned === lastSentText) return;
+                const now = Date.now();
+                if (now - lastSentAt >= 40) {
+                  lastSentAt = now;
+                  lastSentText = cleaned;
+                  streamedAny = true;
+                  emitStream(cleaned, false, ame.delta);
+                }
+                return;
+              }
+              if (ame.type === 'text_end') {
+                const rawEnd = ame.content || accumulatedRaw;
+                const cleaned = sanitizeStageOutput(rawEnd, puppet.name);
+                if (cleaned && cleaned !== lastSentText) {
+                  lastSentAt = Date.now();
+                  lastSentText = cleaned;
+                  streamedAny = true;
+                  emitStream(cleaned, false);
+                }
+              }
+            })
+          : null;
+
+        try {
+          await managed.session.sendCustomMessage(
+            {
+              customType,
+              content,
+              display: true,
+              details: { puppetId: puppet.id, location: camp.currentLocation },
+            },
+            { triggerTurn: true, deliverAs: 'followUp' }
+          );
+          await managed.session.waitForIdle();
+        } finally {
+          unsubStream?.();
+          if (streamedAny) {
+            emitStream(lastSentText, true);
+          }
+        }
 
         const lastAsst = [...managed.session.messages]
           .reverse()
@@ -1199,6 +1339,275 @@ export class PiPuppetHub {
           `【人偶 Pi 会话异常】「${puppet.name}」演出失败：${String(err)}。可点击「重演」手动重试。`,
         ],
         modelUsed: `Error · ${effectiveModel}`,
+        triggeredLoreIds: [],
+        outfitName: activeOutfit?.name,
+      };
+    }
+  }
+
+  /**
+   * Executes one Stage IC puppet performance via ACP v1 (`participantKind: 'puppet'`),
+   * strictly enforcing zero host FS/terminal access and exposing only the 3 read-only
+   * stage memory MCP tools (`search_stage_history`, `read_stage_window`, `search_my_lore`).
+   */
+  private async performPuppetTurnViaAcp(
+    params: {
+      projectId: string;
+      puppet: PuppetCard;
+      direction: string;
+      camp: CampaignSnapshot;
+    },
+    activeOutfit: PuppetCard['outfits'][number] | undefined
+  ): Promise<{
+    swipes: string[];
+    modelUsed: string;
+    triggeredLoreIds: string[];
+    outfitName?: string;
+    toolsUsed?: string[];
+    guardrailRewritten?: boolean;
+  }> {
+    const acpHub = this.host.acpHub!;
+    const { projectId, puppet, direction, camp } = params;
+    const store = this.host.getStore(projectId);
+    const projectDir = store.getProjectDir();
+    const acpConfig = resolvePuppetAcpConfig(puppet, camp);
+    const mcpUrlBase = this.host.getMcpUrlBase?.() || 'http://127.0.0.1:3490';
+    const seenKey = this.key(projectId, puppet.id);
+
+    let seenIds = this.acpSeenStageIds.get(seenKey);
+    if (!seenIds) {
+      seenIds = new Set<string>();
+      this.acpSeenStageIds.set(seenKey, seenIds);
+    }
+
+    const unseenStage: StageEntry[] = [];
+    for (const entry of camp.stageEntries) {
+      if (seenIds.has(entry.id)) continue;
+      if (!isPuppetPresentInStageEntry(entry, puppet.id)) {
+        seenIds.add(entry.id);
+        continue;
+      }
+      unseenStage.push(entry);
+    }
+
+    const recentContextEntries =
+      unseenStage.length > 0
+        ? unseenStage.slice(-8)
+        : camp.stageEntries.filter((e) => isPuppetPresentInStageEntry(e, puppet.id)).slice(-4);
+
+    // Hybrid World Info recall: SillyTavern keyword scan + System One semantic selection (strictly no L4 KP secrets)
+    const scanText = [
+      ...recentContextEntries.slice(-4).map((e) => e.swipes[e.activeSwipe] || ''),
+      direction,
+      activeOutfit?.visualPromptNote || '',
+    ].join('\n');
+
+    const keywordLore = scanWorldInfo({
+      allLore: camp.lore,
+      scanText,
+      puppetId: puppet.id,
+      includeKpSecret: false,
+    });
+
+    const semanticRes = await selectSemanticLore({
+      campaign: camp,
+      puppet,
+      cueText: direction,
+      recentStage: camp.stageEntries,
+    }).catch(() => ({ lore: [] as LoreEntry[], engineUsed: 'off' }));
+
+    const mergedLoreMap = new Map<string, LoreEntry>();
+    for (const l of keywordLore) mergedLoreMap.set(l.id, l);
+    for (const l of semanticRes.lore) mergedLoreMap.set(l.id, l);
+    const triggeredLore = [...mergedLoreMap.values()];
+    const triggeredLoreIds = triggeredLore.map((l) => l.id);
+
+    const recentStageBlock =
+      recentContextEntries.length > 0
+        ? `[最新在场舞台片段]\n${recentContextEntries
+            .map(
+              (e) =>
+                `[${e.timestamp} · ${e.location}] ${e.speakerName}${e.outfitName ? `（${e.outfitName}）` : ''}：\n${e.swipes[e.activeSwipe] || ''}`
+            )
+            .join('\n\n---\n\n')}`
+        : '';
+
+    const loreHintBlock =
+      triggeredLore.length > 0
+        ? `[本幕相关记忆浮现]\n${triggeredLore.map((l) => `• 《${l.title}》：${l.content}`).join('\n')}`
+        : '';
+
+    const sp = puppet.stateProjection;
+    const stateBlock = [
+      `[当前角色状态投影（戏内体感，严禁直接报出数值）]`,
+      `角色：「${puppet.name}」（${puppet.titleLine}）`,
+      `当前穿着：「${activeOutfit?.name || '默认常服'}」${activeOutfit?.visualPromptNote ? `（${activeOutfit.visualPromptNote}）` : ''}`,
+      `地点：${camp.currentLocation}（${camp.currentTime}） · 即时体感：${sp.condition || '平稳'}`,
+      `随身物品：${sp.inventory.join('、') || '无'}`,
+    ].join('\n');
+
+    const cuePrompt = [
+      recentStageBlock,
+      stateBlock,
+      loreHintBlock,
+      `[本轮临时导演提示 · 仅本轮生效]`,
+      direction.trim()
+        ? `导演意图：${direction.trim()}`
+        : `自由接戏：承接刚刚舞台发生的一切，自然做出符合「${puppet.name}」性格的动作与对白。`,
+      `（如需回忆更早剧情或个人已知记忆，仅可调用只读工具 search_stage_history / read_stage_window / search_my_lore；最终请直接输出 120~240 字纯中文第三人称文学叙事与戏内对白，不要加「${puppet.name}：」前缀，严禁任何 OOC 或规则/骰子术语。）`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const shim = { recentToolCalls: [] as string[] };
+    const shimRef = { current: shim as unknown as ManagedPuppetSession };
+    const rawMemoryTools = this.buildPuppetMemoryTools(projectId, puppet.id, shimRef);
+    const mcpTools: TrpgMcpToolDefinition[] = rawMemoryTools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: JSON.parse(
+        JSON.stringify(t.parameters ?? { type: 'object', properties: {} })
+      ) as Record<string, unknown>,
+      execute: async (args) => {
+        const execResult = await (
+          t.execute as (
+            id: string,
+            toolParams: Record<string, unknown>,
+            signal?: AbortSignal,
+            onUpdate?: unknown,
+            ctx?: unknown
+          ) => Promise<{ content?: Array<{ type?: string; text?: string }>; isError?: boolean }>
+        )(`acp-puppet-mcp-${Date.now().toString(36)}`, args, undefined, undefined, undefined);
+        const blocks = Array.isArray(execResult?.content)
+          ? execResult.content
+              .filter(
+                (b): b is { type: 'text'; text: string } =>
+                  b?.type === 'text' && typeof b.text === 'string'
+              )
+              .map((b) => ({ type: 'text' as const, text: b.text }))
+          : [];
+        return {
+          content: blocks.length > 0 ? blocks : [{ type: 'text' as const, text: '' }],
+          ...(execResult?.isError ? { isError: true } : {}),
+        };
+      },
+    }));
+
+    const runOneAcpStagePrompt = async (promptText: string): Promise<string> => {
+      const streamId = `stage-acp-${puppet.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const speakerKind: 'pc' | 'npc' = puppet.roleType === 'npc' ? 'npc' : 'pc';
+      const presentIds =
+        camp.presentPuppetIds && camp.presentPuppetIds.length > 0
+          ? [...camp.presentPuppetIds]
+          : undefined;
+      let lastSentText = '';
+      let lastSentAt = 0;
+
+      const emitStream = (fullText: string, done: boolean, delta?: string) => {
+        if (!this.host.onStageStream) return;
+        this.host.onStageStream(camp, {
+          streamType: 'stage',
+          streamId,
+          speakerId: puppet.id,
+          speakerName: puppet.name,
+          speakerKind,
+          speakerAvatarUrl: puppet.avatarUrl,
+          presentPuppetIds: presentIds,
+          delta,
+          fullText,
+          done,
+          timestamp: new Date().toISOString(),
+        });
+      };
+
+      try {
+        const res = await acpHub.runParticipantPrompt({
+          ctx: {
+            projectId,
+            projectDir,
+            participantKind: 'puppet',
+            participantId: puppet.id,
+            participantName: puppet.name,
+            campaignLoader: () => this.host.loadCampaign(projectId),
+            bashEnabled: false,
+          },
+          config: acpConfig,
+          mcpUrlBase,
+          tools: mcpTools,
+          promptText,
+          onTextDelta: (delta, fullText) => {
+            const cleaned = sanitizeStageOutput(fullText, puppet.name);
+            if (!cleaned || cleaned === lastSentText) return;
+            const now = Date.now();
+            if (now - lastSentAt >= 40) {
+              lastSentAt = now;
+              lastSentText = cleaned;
+              emitStream(cleaned, false, delta);
+            }
+          },
+        });
+        const finalClean = sanitizeStageOutput(res.text, puppet.name);
+        if (finalClean) lastSentText = finalClean;
+        return finalClean;
+      } finally {
+        emitStream(lastSentText, true);
+      }
+    };
+
+    try {
+      let draftText = await runOneAcpStagePrompt(cuePrompt);
+      if (!draftText) {
+        return {
+          swipes: [
+            `【人偶 ACP 会话返回空内容】「${puppet.name}」(${acpConfig.command}) 未产出戏内台词，可点击「重演」重试。`,
+          ],
+          modelUsed: `Error · ACP ${acpConfig.model || acpConfig.command}`,
+          triggeredLoreIds,
+          outfitName: activeOutfit?.name,
+        };
+      }
+
+      // Reuse System One OOC / L4 spoiler guardrail
+      let guardrailRewritten = false;
+      const audit = await auditPuppetPerformance({
+        campaign: camp,
+        puppet,
+        draftText,
+      }).catch(() => ({ pass: true as const, reason: undefined, engineUsed: 'off' }));
+
+      if (!audit.pass) {
+        const rewritePrompt = [
+          `[戏内防出戏重演指令]`,
+          `你上一稿草稿触发了戏内纯净度守卫：${audit.reason || '包含 OOC/元信息/数值或越界剧透'}。`,
+          `请立即彻底改写为纯中文第三人称文学描写与戏内台词（120~240 字），只以「${puppet.name}」在场感官和已知记忆演绎，严禁任何骰子、数值、系统词或未解锁秘密。`,
+        ].join('\n');
+        const rewritten = await runOneAcpStagePrompt(rewritePrompt);
+        if (rewritten) {
+          draftText = rewritten;
+          guardrailRewritten = true;
+        }
+      }
+
+      for (const entry of unseenStage) {
+        seenIds.add(entry.id);
+      }
+
+      const toolsSuffix =
+        shim.recentToolCalls.length > 0 ? ` · 查阅:${shim.recentToolCalls.join('+')}` : '';
+      return {
+        swipes: [draftText],
+        modelUsed: `ACP Puppet · ${acpConfig.model || acpConfig.command}${toolsSuffix}`,
+        triggeredLoreIds,
+        outfitName: activeOutfit?.name,
+        toolsUsed: [...shim.recentToolCalls],
+        guardrailRewritten,
+      };
+    } catch (err) {
+      return {
+        swipes: [
+          `【人偶 ACP 会话异常】「${puppet.name}」(${acpConfig.command}) 演出失败：${err instanceof Error ? err.message : String(err)}。可点击「重演」手动重试。`,
+        ],
+        modelUsed: `Error · ACP ${acpConfig.model || acpConfig.command}`,
         triggeredLoreIds: [],
         outfitName: activeOutfit?.name,
       };

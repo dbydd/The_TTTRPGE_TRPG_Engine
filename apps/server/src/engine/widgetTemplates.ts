@@ -1,3 +1,9 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { CampaignSnapshot } from '../types';
+import { resolveSharedAgentsVaultDir } from './sharedAgentVault';
+
 export interface WidgetTemplateMeta {
   id: string;
   defaultWidgetId: string;
@@ -6,6 +12,9 @@ export interface WidgetTemplateMeta {
   icon: 'scroll' | 'check-square' | 'clock' | 'map' | 'edit' | 'code';
   author: string;
   description: string;
+  isCustomTemplate?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface WidgetTemplateDefinition extends WidgetTemplateMeta {
@@ -1280,10 +1289,225 @@ export const PRESET_WIDGET_TEMPLATES: readonly WidgetTemplateDefinition[] = [
   },
 ];
 
-export function listWidgetTemplateMetas(): WidgetTemplateMeta[] {
-  return PRESET_WIDGET_TEMPLATES.map(({ renderHtml: _omit, ...meta }) => meta);
+function expandHomeDir(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
 }
 
-export function findWidgetTemplate(templateId: string): WidgetTemplateDefinition | undefined {
-  return PRESET_WIDGET_TEMPLATES.find((t) => t.id === templateId);
+export function sanitizeCustomTemplateId(raw: string | undefined, fallback = 'custom-tpl'): string {
+  const base = (raw || '').trim().toLowerCase();
+  const ascii = base
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  if (ascii) return ascii;
+  if (base) {
+    let h = 2166136261;
+    for (let i = 0; i < base.length; i++) {
+      h ^= base.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `tpl-${(h >>> 0).toString(36)}`;
+  }
+  return `${fallback}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Resolves the device-level cross-campaign Custom Widget Templates directory.
+ * Precedence:
+ * 1. `process.env.TTTRPGE_WIDGET_TEMPLATES_DIR`
+ * 2. Sibling `widget-templates` folder next to the Shared Agents Vault (defaults to `~/.tttrpge/widget-templates`)
+ */
+export function resolveCustomWidgetTemplatesDir(
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): string {
+  const envDir = expandHomeDir(process.env.TTTRPGE_WIDGET_TEMPLATES_DIR || '');
+  if (envDir) {
+    return path.isAbsolute(envDir)
+      ? path.resolve(envDir)
+      : path.resolve(projectDir || process.cwd(), envDir);
+  }
+  const sharedAgentsDir = resolveSharedAgentsVaultDir(camp, undefined, projectDir);
+  return path.resolve(sharedAgentsDir, '..', 'widget-templates');
+}
+
+function isBuiltinTemplateId(id: string): boolean {
+  return PRESET_WIDGET_TEMPLATES.some((t) => t.id === id);
+}
+
+export function listCustomWidgetTemplates(
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): WidgetTemplateDefinition[] {
+  const dir = resolveCustomWidgetTemplatesDir(camp, projectDir);
+  if (!fs.existsSync(dir)) return [];
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+
+  const out: WidgetTemplateDefinition[] = [];
+  const metaFiles = entries.filter((f) => f.endsWith('.meta.json')).sort();
+  for (const mf of metaFiles) {
+    const id = mf.slice(0, -'.meta.json'.length);
+    if (!id || isBuiltinTemplateId(id)) continue;
+    const htmlPath = path.join(dir, `${id}.html`);
+    if (!fs.existsSync(htmlPath)) continue;
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(dir, mf), 'utf8')) as Partial<WidgetTemplateMeta>;
+      const html = fs.readFileSync(htmlPath, 'utf8');
+      out.push({
+        id,
+        defaultWidgetId: meta.defaultWidgetId?.trim() || id,
+        title: meta.title?.trim() || id,
+        category:
+          meta.category === 'trpg_core' || meta.category === 'map' || meta.category === 'custom'
+            ? meta.category
+            : 'custom',
+        icon:
+          meta.icon === 'scroll' ||
+          meta.icon === 'check-square' ||
+          meta.icon === 'clock' ||
+          meta.icon === 'map' ||
+          meta.icon === 'edit' ||
+          meta.icon === 'code'
+            ? meta.icon
+            : 'code',
+        author: meta.author?.trim() || '自定义收藏模板',
+        description: meta.description?.trim() || '用户跨战役保存的可编程画布模板。',
+        isCustomTemplate: true,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+        renderHtml: () => html,
+      });
+    } catch {
+      // skip malformed custom template
+    }
+  }
+  return out;
+}
+
+export function saveCustomWidgetTemplate(
+  params: {
+    id?: string;
+    title: string;
+    description?: string;
+    author?: string;
+    category?: WidgetTemplateMeta['category'];
+    icon?: WidgetTemplateMeta['icon'];
+    html: string;
+  },
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): { ok: true; template: WidgetTemplateMeta; templatesDir: string } | { ok: false; error: string; status: number } {
+  const title = params.title.trim();
+  const html = params.html;
+  if (!title) return { ok: false, error: '模板标题不能为空', status: 400 };
+  if (!html || !html.trim()) return { ok: false, error: '模板 HTML 内容不能为空', status: 400 };
+
+  let id = sanitizeCustomTemplateId(params.id || title, 'custom-tpl');
+  if (isBuiltinTemplateId(id)) {
+    if (params.id?.trim()) {
+      return { ok: false, error: `模板 ID「${id}」与内置预制模板冲突，请更换 ID`, status: 400 };
+    }
+    id = `custom-${id}`;
+  }
+
+  const dir = resolveCustomWidgetTemplatesDir(camp, projectDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const metaPath = path.join(dir, `${id}.meta.json`);
+  const htmlPath = path.join(dir, `${id}.html`);
+
+  const nowIso = new Date().toISOString();
+  let createdAt = nowIso;
+  if (fs.existsSync(metaPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<WidgetTemplateMeta>;
+      if (typeof existing.createdAt === 'string' && existing.createdAt) {
+        createdAt = existing.createdAt;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const meta: WidgetTemplateMeta = {
+    id,
+    defaultWidgetId: id,
+    title,
+    category:
+      params.category === 'trpg_core' || params.category === 'map' || params.category === 'custom'
+        ? params.category
+        : 'custom',
+    icon:
+      params.icon === 'scroll' ||
+      params.icon === 'check-square' ||
+      params.icon === 'clock' ||
+      params.icon === 'map' ||
+      params.icon === 'edit' ||
+      params.icon === 'code'
+        ? params.icon
+        : 'code',
+    author: params.author?.trim() || '自定义收藏模板',
+    description: params.description?.trim() || '用户跨战役保存的可编程画布模板。',
+    isCustomTemplate: true,
+    createdAt,
+    updatedAt: nowIso,
+  };
+
+  fs.writeFileSync(metaPath, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(htmlPath, html, 'utf8');
+  return { ok: true, template: meta, templatesDir: dir };
+}
+
+export function deleteCustomWidgetTemplate(
+  templateId: string,
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): { ok: true; deletedId: string } | { ok: false; error: string; status: number } {
+  const cleanId = templateId.trim();
+  if (!cleanId || cleanId.includes('/') || cleanId.includes('\\') || cleanId.includes('..')) {
+    return { ok: false, error: '非法的模板 ID', status: 400 };
+  }
+  if (isBuiltinTemplateId(cleanId)) {
+    return { ok: false, error: `内置预制模板「${cleanId}」不可删除`, status: 400 };
+  }
+  const dir = resolveCustomWidgetTemplatesDir(camp, projectDir);
+  const metaPath = path.join(dir, `${cleanId}.meta.json`);
+  const htmlPath = path.join(dir, `${cleanId}.html`);
+  if (!fs.existsSync(metaPath) && !fs.existsSync(htmlPath)) {
+    return { ok: false, error: `未找到自定义组件模板：${cleanId}`, status: 404 };
+  }
+  if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
+  if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
+  return { ok: true, deletedId: cleanId };
+}
+
+export function listWidgetTemplateMetas(
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): WidgetTemplateMeta[] {
+  const builtins = PRESET_WIDGET_TEMPLATES.map(({ renderHtml: _omit, ...meta }) => meta);
+  const customs = listCustomWidgetTemplates(camp, projectDir).map(
+    ({ renderHtml: _omit, ...meta }) => meta
+  );
+  return [...builtins, ...customs];
+}
+
+export function findWidgetTemplate(
+  templateId: string,
+  camp?: Pick<CampaignSnapshot, 'modelConfig'> | null,
+  projectDir?: string
+): WidgetTemplateDefinition | undefined {
+  const builtin = PRESET_WIDGET_TEMPLATES.find((t) => t.id === templateId);
+  if (builtin) return builtin;
+  return listCustomWidgetTemplates(camp, projectDir).find((t) => t.id === templateId);
 }

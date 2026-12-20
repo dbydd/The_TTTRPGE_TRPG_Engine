@@ -1,4 +1,10 @@
-import type { CampaignSnapshot, RollData, TableMessage, UserRole } from '../types';
+import type {
+  CampaignSnapshot,
+  LiveTextStreamEvent,
+  RollData,
+  TableMessage,
+  UserRole,
+} from '../types';
 import { getHumanAgent } from './context';
 
 export function parseViewerRole(raw?: string | null): UserRole {
@@ -93,13 +99,19 @@ export function projectCampaignForRole(
     };
   });
 
-  const stageEntries = camp.stageEntries.map((entry) => {
-    const canSeeDirection =
-      role === 'human_pl' && Boolean(humanPuppetId) && entry.speakerId === humanPuppetId;
-    if (canSeeDirection || !entry.ephemeralDirection) return entry;
-    const { ephemeralDirection: _hidden, ...rest } = entry;
-    return rest;
-  });
+  const stageEntries = camp.stageEntries
+    .filter((entry) => {
+      if (role !== 'human_pl') return true;
+      if (!entry.presentPuppetIds || entry.presentPuppetIds.length === 0) return true;
+      return Boolean(humanPuppetId) && entry.presentPuppetIds.includes(humanPuppetId);
+    })
+    .map((entry) => {
+      const canSeeDirection =
+        role === 'human_pl' && Boolean(humanPuppetId) && entry.speakerId === humanPuppetId;
+      if (canSeeDirection || !entry.ephemeralDirection) return entry;
+      const { ephemeralDirection: _hidden, ...rest } = entry;
+      return rest;
+    });
 
   const mapBoard = camp.mapBoard
     ? {
@@ -110,7 +122,7 @@ export function projectCampaignForRole(
       }
     : undefined;
 
-  return {
+  const safeCamp: CampaignSnapshot = {
     ...camp,
     channels,
     tableMessages,
@@ -120,6 +132,10 @@ export function projectCampaignForRole(
     stageEntries,
     ...(mapBoard ? { mapBoard } : {}),
   };
+  if (safeCamp.worldBox?.perspective === 'kp') {
+    delete safeCamp.worldBox;
+  }
+  return safeCamp;
 }
 
 /**
@@ -135,4 +151,36 @@ export function canReceiveAgentTrace(
   if (role === 'spectator') return false;
   const human = getHumanAgent(camp);
   return Boolean(human && human.id === agentId);
+}
+
+/**
+ * Determines whether a live streaming `text_stream` event (Stage performance / KP narration / Table reply)
+ * may be delivered to a WebSocket client viewing with `role`.
+ * Enforces both private channel isolation (table streams) and split-party presence isolation (stage streams).
+ */
+export function canReceiveTextStream(
+  camp: CampaignSnapshot,
+  event: LiveTextStreamEvent,
+  role: UserRole
+): boolean {
+  if (role === 'human_kp') return true;
+
+  if (event.streamType === 'table') {
+    const chId = event.channelId || 'main';
+    const channel = camp.channels.find((c) => c.id === chId);
+    const isMain = chId === 'main' || channel?.kind === 'main';
+    if (isMain) return true;
+    if (role === 'spectator') return false;
+    const human = getHumanAgent(camp);
+    return Boolean(human && channel && channel.memberIds.includes(human.id));
+  }
+
+  // streamType === 'stage'
+  if (role === 'spectator') return true;
+  if (event.presentPuppetIds && event.presentPuppetIds.length > 0) {
+    const human = getHumanAgent(camp);
+    const humanPuppetId = human?.boundPuppetId || '';
+    return Boolean(humanPuppetId && event.presentPuppetIds.includes(humanPuppetId));
+  }
+  return true;
 }

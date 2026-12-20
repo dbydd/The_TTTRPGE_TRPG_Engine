@@ -324,6 +324,148 @@ export async function handleStageRoutes(
     });
   }
 
+  // ---- Stage: Scene & Split-Party Presence Control (KP) ----
+  if (req.method === 'POST' && pathname === '/api/stage/scene') {
+    if (viewerRole !== 'human_kp') {
+      return jsonResponse({ error: '仅 KP 视角可调整舞台场景或分队在场名单' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const body = (await req.json().catch(() => ({}))) as {
+      location?: string;
+      currentTime?: string;
+      presentPuppetIds?: string[] | null;
+    };
+    const camp = store.load();
+    if (typeof body.location === 'string' && body.location.trim()) {
+      camp.currentLocation = body.location.trim();
+    }
+    if (typeof body.currentTime === 'string' && body.currentTime.trim()) {
+      camp.currentTime = body.currentTime.trim();
+    }
+    if (body.presentPuppetIds === null) {
+      delete camp.presentPuppetIds;
+    } else if (Array.isArray(body.presentPuppetIds)) {
+      if (body.presentPuppetIds.length === 0) {
+        delete camp.presentPuppetIds;
+      } else {
+        const resolvedIds = Array.from(
+          new Set(
+            body.presentPuppetIds
+              .map((raw) => {
+                const token = String(raw || '').trim();
+                if (!token) return null;
+                const exact = camp.puppets.find((p) => p.id === token || p.name === token);
+                if (exact) return exact.id;
+                const partial = camp.puppets.find(
+                  (p) => p.name.includes(token) || token.includes(p.name)
+                );
+                return partial ? partial.id : null;
+              })
+              .filter((x): x is string => Boolean(x))
+          )
+        );
+        if (resolvedIds.length === 0) {
+          return jsonResponse({ error: '未匹配到有效的在场人偶 ID 或名称' }, 400);
+        }
+        camp.presentPuppetIds = resolvedIds;
+      }
+    }
+    store.save(camp);
+    ctx.realtime.broadcastCampaign(camp);
+    return jsonResponse({
+      scene: {
+        location: camp.currentLocation,
+        currentTime: camp.currentTime,
+        presentPuppetIds: camp.presentPuppetIds ?? null,
+      },
+      campaign: projectCampaignForRole(camp, viewerRole),
+    });
+  }
+
+  // ---- Stage: Inline Edit & Delete / Truncate ----
+  const stageEntryMatch = pathname.match(/^\/api\/stage\/entries\/([^/]+)$/);
+  if (stageEntryMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可编辑或删除舞台演出记录' }, 403);
+    }
+    const entryId = decodeURIComponent(stageEntryMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const idx = camp.stageEntries.findIndex((e) => e.id === entryId);
+    if (idx < 0) return jsonResponse({ error: '未找到指定舞台演出条目' }, 404);
+    const targetEntry = camp.stageEntries[idx];
+    const humanPuppet = getHumanBoundPuppet(camp);
+    const isOwnPuppetEntry = Boolean(humanPuppet && targetEntry.speakerId === humanPuppet.id);
+
+    if (req.method === 'PATCH') {
+      if (viewerRole !== 'human_kp' && !isOwnPuppetEntry) {
+        return jsonResponse({ error: '玩家仅可编辑自己绑定人偶的舞台条目' }, 403);
+      }
+      const body = (await req.json().catch(() => ({}))) as { text?: string };
+      const nextText = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!nextText) {
+        return jsonResponse({ error: '舞台演出正文不能为空' }, 400);
+      }
+      const swipeIdx = Math.max(
+        0,
+        Math.min(targetEntry.activeSwipe, Math.max(0, targetEntry.swipes.length - 1))
+      );
+      targetEntry.swipes[swipeIdx] = nextText;
+      targetEntry.activeSwipe = swipeIdx;
+
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      await ctx.piPuppetHub?.injectStageRevision?.(camp.id, targetEntry);
+      await ctx.piHub?.injectStageRevisionToAll?.(camp.id, targetEntry);
+      return jsonResponse({
+        entry: targetEntry,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+
+    if (req.method === 'DELETE') {
+      let bodyMode: string | undefined;
+      try {
+        const raw = await req.text();
+        if (raw.trim()) {
+          const parsed = JSON.parse(raw) as { mode?: string };
+          bodyMode = parsed.mode;
+        }
+      } catch {
+        // ignore empty/non-json delete body
+      }
+      const modeRaw = url.searchParams.get('mode') || bodyMode || 'single';
+      const mode: 'single' | 'truncate' = modeRaw === 'truncate' ? 'truncate' : 'single';
+
+      if (viewerRole !== 'human_kp' && !isOwnPuppetEntry) {
+        return jsonResponse(
+          {
+            error:
+              mode === 'truncate'
+                ? '玩家仅可从自己绑定人偶的条目处截断，或切换至 KP 视角执行任意截断'
+                : '玩家仅可删除自己绑定人偶的舞台条目',
+          },
+          403
+        );
+      }
+
+      let deletedIds: string[];
+      if (mode === 'truncate') {
+        deletedIds = camp.stageEntries.slice(idx).map((e) => e.id);
+        camp.stageEntries = camp.stageEntries.slice(0, idx);
+      } else {
+        deletedIds = [targetEntry.id];
+        camp.stageEntries.splice(idx, 1);
+      }
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        deletedIds,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+  }
+
   if (req.method === 'POST' && pathname === '/api/stage/swipe') {
     const store = ctx.projects.getStore();
     const body = (await req.json()) as { entryId: string; delta: number };

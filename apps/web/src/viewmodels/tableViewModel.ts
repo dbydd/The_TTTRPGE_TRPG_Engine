@@ -362,6 +362,9 @@ export interface TableViewModel {
   ) => Promise<boolean>;
   uploadChatImages: (files: File[] | FileList) => Promise<TableImageAttachment[]>;
   retryMessage: (messageId: string) => Promise<void>;
+  editMessage: (messageId: string, body: string) => Promise<void>;
+  deleteMessage: (messageId: string, mode?: 'single' | 'truncate') => Promise<void>;
+  preemptChannel: (channelId?: string) => Promise<boolean>;
   requestChecks: (payload: RequestChecksInput) => Promise<void>;
   executeRoll: (rollId: string) => Promise<void>;
   executeRollBatch: (channelId: string, messageIds?: string[], batchId?: string) => Promise<void>;
@@ -550,6 +553,34 @@ export function createTableViewModel(
     }
   };
 
+  const editMessage = async (messageId: string, body: string): Promise<void> => {
+    const trimmed = body.trim();
+    if (!trimmed) return;
+    const res = await repo.editTableMessage(messageId, trimmed);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteMessage = async (
+    messageId: string,
+    mode: 'single' | 'truncate' = 'single'
+  ): Promise<void> => {
+    const res = await repo.deleteTableMessage(messageId, mode);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const preemptChannel = async (channelId?: string): Promise<boolean> => {
+    try {
+      const targetChannel = channelId || store.getState().activeChannelId || 'main';
+      const res = await repo.preemptTableChannel(targetChannel);
+      if (res.preempted) {
+        store.setState({ freeChatRunning: false });
+      }
+      return Boolean(res.preempted);
+    } catch {
+      return false;
+    }
+  };
+
   const requestChecks = async (payload: RequestChecksInput): Promise<void> => {
     const res = await repo.requestChecks(payload);
     store.setState({ campaign: res.campaign });
@@ -650,6 +681,9 @@ export function createTableViewModel(
     sendMessage,
     uploadChatImages,
     retryMessage,
+    editMessage,
+    deleteMessage,
+    preemptChannel,
     requestChecks,
     executeRoll,
     executeRollBatch,

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { shouldUseAcpForAgent } from '../acp';
 import type { DiceRuleDirection } from '../engine/dice';
 import { decideTableAutoActIntent } from '../engine/systemOne';
 import { jsonResponse, safeExtFromMime } from '../http/responses';
@@ -271,6 +272,8 @@ export async function handleTableRoutes(
       isWhisper: channelObj.kind !== 'main',
     };
     camp.tableMessages.push(userMsg);
+    // Clear any active human typing preemption window now that the message has been submitted
+    ctx.table?.clearHumanPreempt?.(camp.id, channelObj.id);
 
     // Persist & broadcast user's message immediately so UI updates without waiting for AI loops
     store.save(camp);
@@ -385,7 +388,7 @@ export async function handleTableRoutes(
       promptText = prevMsg ? prevMsg.body : '请继续当前话题的自然讨论。';
     }
 
-    if (responder.llmConfig.mode === 'demo') {
+    if (responder.llmConfig.mode === 'demo' && !shouldUseAcpForAgent(responder, camp)) {
       await ctx.table.executeSingleAgentTurn({
         store,
         camp,
@@ -424,6 +427,104 @@ export async function handleTableRoutes(
     await runRetry();
     const finalCamp = store.load();
     return jsonResponse({ campaign: projectCampaignForRole(finalCamp, viewerRole) });
+  }
+
+  // ---- Table: Inline Edit & Delete / Truncate Message ----
+  const tableMsgMatch = pathname.match(/^\/api\/table\/messages\/([^/]+)$/);
+  if (tableMsgMatch) {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可编辑或删除桌边消息' }, 403);
+    }
+    const msgId = decodeURIComponent(tableMsgMatch[1]);
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const idx = camp.tableMessages.findIndex((m) => m.id === msgId);
+    if (idx < 0) return jsonResponse({ error: '未找到指定桌边消息' }, 404);
+    const targetMsg = camp.tableMessages[idx];
+
+    // Enforce channel visibility firewall for human_pl
+    if (viewerRole === 'human_pl') {
+      const ch = camp.channels.find((c) => c.id === targetMsg.channel);
+      const isMain = targetMsg.channel === 'main' || ch?.kind === 'main';
+      const human = getHumanAgent(camp);
+      if (!isMain && (!human || !ch || !ch.memberIds.includes(human.id))) {
+        return jsonResponse({ error: '无权操作该私密频道中的消息' }, 403);
+      }
+    }
+
+    if (req.method === 'PATCH') {
+      const body = (await req.json().catch(() => ({}))) as { body?: string };
+      const nextBody = typeof body.body === 'string' ? body.body.trim() : '';
+      if (!nextBody) {
+        return jsonResponse({ error: '消息正文不能为空' }, 400);
+      }
+      targetMsg.body = nextBody;
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        message: targetMsg,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+
+    if (req.method === 'DELETE') {
+      let bodyMode: string | undefined;
+      try {
+        const raw = await req.text();
+        if (raw.trim()) {
+          const parsed = JSON.parse(raw) as { mode?: string };
+          bodyMode = parsed.mode;
+        }
+      } catch {
+        // ignore empty/non-json delete body
+      }
+      const modeRaw = url.searchParams.get('mode') || bodyMode || 'single';
+      const mode: 'single' | 'truncate' = modeRaw === 'truncate' ? 'truncate' : 'single';
+
+      let deletedIds: string[];
+      if (mode === 'truncate') {
+        const targetChannel = targetMsg.channel;
+        deletedIds = [];
+        camp.tableMessages = camp.tableMessages.filter((m, i) => {
+          if (i >= idx && m.channel === targetChannel) {
+            deletedIds.push(m.id);
+            return false;
+          }
+          return true;
+        });
+      } else {
+        deletedIds = [targetMsg.id];
+        camp.tableMessages.splice(idx, 1);
+      }
+      store.save(camp);
+      ctx.realtime.broadcastCampaign(camp);
+      return jsonResponse({
+        deletedIds,
+        campaign: projectCampaignForRole(camp, viewerRole),
+      });
+    }
+  }
+
+  // ---- Table: Human Typing Preemption (yield AI free-chat / cascade floor cleanly) ----
+  if (req.method === 'POST' && pathname === '/api/table/preempt') {
+    if (viewerRole === 'spectator') {
+      return jsonResponse({ error: '观战视角不可抢占桌边发言麦权' }, 403);
+    }
+    const store = ctx.projects.getStore();
+    const camp = store.load();
+    const body = (await req.json().catch(() => ({}))) as {
+      channelId?: string;
+      channel?: string;
+      durationMs?: number;
+    };
+    const channelId = (body.channelId || body.channel || 'main').trim() || 'main';
+    const preemptUntil = ctx.table.preemptChannel(camp.id, channelId, body.durationMs);
+    return jsonResponse({
+      ok: true,
+      preempted: true,
+      channelId,
+      preemptUntil,
+    });
   }
 
   // ---- Autonomous Multi-Turn Free Chat via Native Pi AgentSessions ----
@@ -739,7 +840,7 @@ export async function handleTableRoutes(
       return `${idx + 1}. 角色「${r.actorName}」· 技能「${r.skill}」：${verdictLine}`;
     });
 
-    if (kpAgent.llmConfig.mode === 'demo') {
+    if (kpAgent.llmConfig.mode === 'demo' && !shouldUseAcpForAgent(kpAgent, camp)) {
       const hasSecret = recentBatch.some((m) => m.roll?.secret);
       const publicSummary = recentBatch
         .map((m) => {

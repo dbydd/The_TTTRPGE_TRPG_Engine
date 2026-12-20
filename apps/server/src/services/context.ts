@@ -1,3 +1,4 @@
+import type { AcpSessionHub } from '../acp';
 import type { ProjectManager } from '../db/projectManager';
 import type { PiPuppetHub } from '../engine/piPuppetHub';
 import type { PiSessionHub } from '../engine/piSessionHub';
@@ -12,6 +13,7 @@ import type { StageOrchestrator } from './stageOrchestrator';
 import type { StickerService } from './stickerService';
 import type { TableOrchestrator } from './tableOrchestrator';
 import type { TurnQueue } from './turnQueue';
+import type { WorldBoxService } from './worldBoxService';
 
 export interface ServerPaths {
   repoRoot: string;
@@ -34,6 +36,9 @@ export interface ServerContext {
   piObservatory: PiObservatoryService;
   /** Background AI turn queue; absent in hand-built test contexts (routes then run turns inline). */
   turns?: TurnQueue;
+  worldBox?: WorldBoxService;
+  acpHub?: AcpSessionHub;
+  getMcpUrlBase?: () => string;
   paths: ServerPaths;
 }
 

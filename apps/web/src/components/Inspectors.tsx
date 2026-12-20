@@ -374,12 +374,14 @@ export const PuppetInspectorModal: React.FC<PuppetInspectorModalProps> = ({
 
   // Per-puppet LLM config
   const [llm, setLlm] = useState<PuppetLLMConfig>(puppet.llmConfig);
+  const [acpArgsDraft, setAcpArgsDraft] = useState((puppet.llmConfig.acpArgs || []).join(' '));
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState('');
 
   useEffect(() => {
     setLlm(puppet.llmConfig);
+    setAcpArgsDraft((puppet.llmConfig.acpArgs || []).join(' '));
   }, [puppet.id, puppet.llmConfig]);
 
   const handleSelectCatalogModel = (m: DiscoveredModel) => {
@@ -483,7 +485,10 @@ export const PuppetInspectorModal: React.FC<PuppetInspectorModalProps> = ({
                     绑定玩家：{puppet.ownerDisplayName} · 文件映射：puppets/{puppet.id}.json
                   </div>
                   <div className="stage-speaker-meta">
-                    独立模型：{puppet.llmConfig.model || '未选择模型'}
+                    独立模型：
+                    {puppet.llmConfig.runMode === 'acp'
+                      ? `ACP · ${puppet.llmConfig.acpCommand || '全局 ACP'} (${puppet.llmConfig.model || '默认模型'})`
+                      : puppet.llmConfig.model || '未选择模型'}
                   </div>
                 </div>
               </div>
@@ -799,94 +804,197 @@ export const PuppetInspectorModal: React.FC<PuppetInspectorModalProps> = ({
                   为「{puppet.name}」单独配置推理模型（互不影响其他角色）
                 </h4>
 
-                <div className="inspector-model-card">
-                  <div className="inspector-model-card-info">
-                    <div className="s-provider-title-line">
-                      <span className="inspector-model-card-id omp-mono">
-                        {llm.model || '未选择模型'}
-                      </span>
-                      <span
-                        className={`s-proto-pill is-${normalizeModelProtocol(llm.api)}`}
-                        title={PROTOCOL_LABELS[normalizeModelProtocol(llm.api)].full}
-                      >
-                        {protocolPillLabel(llm.api)}
-                      </span>
-                    </div>
-                    <div className="stage-speaker-meta omp-mono">
-                      {llm.baseUrl || '未配置端点（点击右侧「选择模型」从供应商目录选取）'}
-                    </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
+                  <span className="field-label" style={{ margin: 0 }}>
+                    人偶运行方式（Run Mode）
+                  </span>
+                  <div className="segmented" role="group" aria-label="人偶运行模式">
+                    <button
+                      type="button"
+                      className="segmented-item"
+                      aria-pressed={(llm.runMode || 'llm_api') === 'llm_api'}
+                      onClick={() => setLlm({ ...llm, runMode: 'llm_api' })}
+                    >
+                      LLM API
+                    </button>
+                    <button
+                      type="button"
+                      className="segmented-item"
+                      aria-pressed={llm.runMode === 'acp'}
+                      onClick={() => setLlm({ ...llm, liveEnabled: true, runMode: 'acp' })}
+                    >
+                      ACP 智能体协议
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => setModelPickerOpen(true)}
-                  >
-                    <Sparkles size={14} />
-                    选择模型
-                  </button>
                 </div>
 
-                <div className="profile-fields" style={{ marginTop: 10 }}>
-                  <div className="field-group">
-                    <label className="field-label">API 协议 (Protocol)</label>
-                    <select
-                      className="sandbox-select"
-                      style={{ minHeight: 36 }}
-                      value={normalizeModelProtocol(llm.api)}
-                      onChange={(e) => setLlm({ ...llm, api: e.target.value as ModelApiProtocol })}
-                    >
-                      <option value="openai-completions">OpenAI Chat (/v1/chat/completions)</option>
-                      <option value="openai-responses">OpenAI Responses (/v1/responses)</option>
-                      <option value="anthropic-messages">Anthropic Messages (/v1/messages)</option>
-                    </select>
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label">Base URL</label>
-                    <input
-                      className="composer-textarea"
-                      style={{ minHeight: 36 }}
-                      placeholder="https://api.openai.com/v1"
-                      value={llm.baseUrl}
-                      onChange={(e) => setLlm({ ...llm, baseUrl: e.target.value })}
+                {llm.runMode === 'acp' ? (
+                  <>
+                    <div className="inspector-model-card">
+                      <div className="inspector-model-card-info">
+                        <div className="s-provider-title-line">
+                          <span className="inspector-model-card-id omp-mono">
+                            {llm.model || 'ACP 智能体默认模型'}
+                          </span>
+                          <span className="s-proto-pill is-openai-responses">ACP</span>
+                        </div>
+                        <div className="stage-speaker-meta omp-mono">
+                          {llm.acpCommand?.trim()
+                            ? `${llm.acpCommand} ${(llm.acpArgs || []).join(' ')}`.trim()
+                            : '留空继承全局人偶 / Agent ACP 启动命令'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="profile-fields" style={{ marginTop: 10 }}>
+                      <div className="field-group">
+                        <label className="field-label">ACP 启动命令（留空跟随全局）</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          placeholder="例如：omp（留空继承全局 ACP）"
+                          value={llm.acpCommand || ''}
+                          onChange={(e) => setLlm({ ...llm, acpCommand: e.target.value })}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">ACP 启动参数（空格分隔）</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          placeholder="--mode=acp"
+                          value={acpArgsDraft}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setAcpArgsDraft(raw);
+                            setLlm({
+                              ...llm,
+                              acpArgs: raw
+                                .split(/[\s,]+/)
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            });
+                          }}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">ACP 模型 ID（可选）</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          placeholder="留空则使用 ACP 智能体默认模型"
+                          value={llm.model}
+                          onChange={(e) => setLlm({ ...llm, model: e.target.value })}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">ACP 会话模式 ID（可选）</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          placeholder="留空使用默认 mode"
+                          value={llm.acpModeId || ''}
+                          onChange={(e) =>
+                            setLlm({ ...llm, acpModeId: e.target.value || undefined })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="inspector-model-card">
+                      <div className="inspector-model-card-info">
+                        <div className="s-provider-title-line">
+                          <span className="inspector-model-card-id omp-mono">
+                            {llm.model || '未选择模型'}
+                          </span>
+                          <span
+                            className={`s-proto-pill is-${normalizeModelProtocol(llm.api)}`}
+                            title={PROTOCOL_LABELS[normalizeModelProtocol(llm.api)].full}
+                          >
+                            {protocolPillLabel(llm.api)}
+                          </span>
+                        </div>
+                        <div className="stage-speaker-meta omp-mono">
+                          {llm.baseUrl || '未配置端点（点击右侧「选择模型」从供应商目录选取）'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => setModelPickerOpen(true)}
+                      >
+                        <Sparkles size={14} />
+                        选择模型
+                      </button>
+                    </div>
+
+                    <div className="profile-fields" style={{ marginTop: 10 }}>
+                      <div className="field-group">
+                        <label className="field-label">API 协议 (Protocol)</label>
+                        <select
+                          className="sandbox-select"
+                          style={{ minHeight: 36 }}
+                          value={normalizeModelProtocol(llm.api)}
+                          onChange={(e) =>
+                            setLlm({ ...llm, api: e.target.value as ModelApiProtocol })
+                          }
+                        >
+                          <option value="openai-completions">OpenAI Chat (/v1/chat/completions)</option>
+                          <option value="openai-responses">OpenAI Responses (/v1/responses)</option>
+                          <option value="anthropic-messages">Anthropic Messages (/v1/messages)</option>
+                        </select>
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">Base URL</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          placeholder="https://api.openai.com/v1"
+                          value={llm.baseUrl}
+                          onChange={(e) => setLlm({ ...llm, baseUrl: e.target.value })}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">Model ID</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          value={llm.model}
+                          onChange={(e) => setLlm({ ...llm, model: e.target.value })}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">API Key</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          type="password"
+                          value={llm.apiKey}
+                          onChange={(e) => setLlm({ ...llm, apiKey: e.target.value })}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label">Temperature</label>
+                        <input
+                          className="composer-textarea"
+                          style={{ minHeight: 36 }}
+                          type="number"
+                          step="0.05"
+                          min="0"
+                          max="1.5"
+                          value={llm.temperature}
+                          onChange={(e) => setLlm({ ...llm, temperature: Number(e.target.value) })}
+                        />
+                      </div>
+                    </div>
+                    <ProtocolKnobsEditor
+                      knobs={llm}
+                      onChange={(patch) => setLlm({ ...llm, ...patch })}
                     />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label">Model ID</label>
-                    <input
-                      className="composer-textarea"
-                      style={{ minHeight: 36 }}
-                      value={llm.model}
-                      onChange={(e) => setLlm({ ...llm, model: e.target.value })}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label">API Key</label>
-                    <input
-                      className="composer-textarea"
-                      style={{ minHeight: 36 }}
-                      type="password"
-                      value={llm.apiKey}
-                      onChange={(e) => setLlm({ ...llm, apiKey: e.target.value })}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label">Temperature</label>
-                    <input
-                      className="composer-textarea"
-                      style={{ minHeight: 36 }}
-                      type="number"
-                      step="0.05"
-                      min="0"
-                      max="1.5"
-                      value={llm.temperature}
-                      onChange={(e) => setLlm({ ...llm, temperature: Number(e.target.value) })}
-                    />
-                  </div>
-                </div>
-                <ProtocolKnobsEditor
-                  knobs={llm}
-                  onChange={(patch) => setLlm({ ...llm, ...patch })}
-                />
+                  </>
+                )}
                 <div style={{ marginTop: 10 }}>
                   <button
                     type="button"

@@ -1,34 +1,39 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Download,
   Eye,
   Images,
   LayoutGrid,
+  Lock,
   MessageSquare,
   MoreHorizontal,
   SlidersHorizontal,
   Sparkles,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   MOBILE_TAB_ORDER,
   deriveAiActivity,
+  describeModelSetupHint,
   useAppSelector,
   useAppearanceSelector,
   useAppearanceViewModel,
+  useNoticeViewModel,
   useWorkspaceViewModel,
 } from './viewmodels';
 import { StagePane } from './components/StagePane';
 import { TablePane } from './components/TablePane';
 import { CanvasPane } from './components/CanvasPane';
 import { PaneErrorBoundary } from './components/PaneErrorBoundary';
-import { WorkbenchModals } from './components/WorkbenchModals';
+import { WorkbenchModals, isQuickStartDismissed } from './components/WorkbenchModals';
 import { LiquidBackdrop } from './components/liquid/LiquidBackdrop';
 import { AppearancePanel } from './components/liquid/AppearancePanel';
 import { NoticeStack, RealtimeDot } from './components/liquid/NoticeStack';
 import { AiActivityPill } from './components/liquid/AiActivityPill';
+import type { DesktopPaneLayoutControl } from './components/liquid/PaneWindowControls';
 import {
   useAppearanceDocumentSync,
   useLiquidInteractions,
@@ -36,6 +41,63 @@ import {
   useSwipeNavigation,
 } from './components/liquid/liquidHooks';
 import type { MobileTabId } from './types/trpg';
+
+const DESKTOP_LAYOUT_STORAGE_KEY = 'tttrpge.desktopLayout.v1';
+const DEFAULT_PANE_WEIGHTS: Record<MobileTabId, number> = {
+  stage: 1.05,
+  table: 1.15,
+  canvas: 1,
+};
+
+interface PersistedDesktopLayout {
+  weights: Record<MobileTabId, number>;
+  collapsed: Record<MobileTabId, boolean>;
+}
+
+function readDesktopLayout(): PersistedDesktopLayout {
+  const fallback: PersistedDesktopLayout = {
+    weights: { ...DEFAULT_PANE_WEIGHTS },
+    collapsed: { stage: false, table: false, canvas: false },
+  };
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback;
+    const raw = window.localStorage.getItem(DESKTOP_LAYOUT_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedDesktopLayout>;
+    const w = parsed.weights;
+    const c = parsed.collapsed;
+    const clampWeight = (val: unknown, def: number) =>
+      typeof val === 'number' && Number.isFinite(val) ? Math.min(4, Math.max(0.35, val)) : def;
+    const collapsed: Record<MobileTabId, boolean> = {
+      stage: Boolean(c?.stage),
+      table: Boolean(c?.table),
+      canvas: Boolean(c?.canvas),
+    };
+    if (collapsed.stage && collapsed.table && collapsed.canvas) {
+      collapsed.table = false;
+    }
+    return {
+      weights: {
+        stage: clampWeight(w?.stage, DEFAULT_PANE_WEIGHTS.stage),
+        table: clampWeight(w?.table, DEFAULT_PANE_WEIGHTS.table),
+        canvas: clampWeight(w?.canvas, DEFAULT_PANE_WEIGHTS.canvas),
+      },
+      collapsed,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveDesktopLayout(layout: PersistedDesktopLayout): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(DESKTOP_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
 
 const ROLE_OPTIONS = [
   ['human_pl', '人类 PL'],
@@ -55,14 +117,14 @@ const PANE_NAMES: Record<MobileTabId, string> = {
   canvas: '动态桌面画布',
 };
 
-function renderPane(tab: MobileTabId): React.ReactNode {
+function renderPane(tab: MobileTabId, paneLayout?: DesktopPaneLayoutControl): React.ReactNode {
   switch (tab) {
     case 'stage':
-      return <StagePane />;
+      return <StagePane paneLayout={paneLayout} />;
     case 'table':
-      return <TablePane />;
+      return <TablePane paneLayout={paneLayout} />;
     case 'canvas':
-      return <CanvasPane />;
+      return <CanvasPane paneLayout={paneLayout} />;
     default:
       return null;
   }
@@ -90,9 +152,11 @@ const LiquidSplash: React.FC<{ error?: string | null }> = ({ error }) => (
 export const App: React.FC = () => {
   const workspaceVM = useWorkspaceViewModel();
   const appearanceVM = useAppearanceViewModel();
+  const noticeVM = useNoticeViewModel();
   const {
     campaignId,
     campaignTitle,
+    modelConfig,
     pendingRollCount,
     loadError,
     userRole,
@@ -103,6 +167,7 @@ export const App: React.FC = () => {
   } = useAppSelector((s) => ({
     campaignId: s.campaign?.id ?? null,
     campaignTitle: s.campaign?.title ?? '',
+    modelConfig: s.campaign?.modelConfig ?? null,
     pendingRollCount: s.campaign
       ? s.campaign.tableMessages.filter((m) => m.roll?.pending).length
       : 0,
@@ -124,6 +189,15 @@ export const App: React.FC = () => {
       panelOpen: s.panelOpen,
     }));
 
+  // Desktop 3-pane resizable / collapsible / maximizable state
+  const [desktopLayout, setDesktopLayout] = useState<PersistedDesktopLayout>(() =>
+    readDesktopLayout()
+  );
+  const [maximizedPane, setMaximizedPane] = useState<MobileTabId | null>(null);
+  const [draggingSplitter, setDraggingSplitter] = useState<0 | 1 | null>(null);
+  const desktopGridRef = useRef<HTMLElement | null>(null);
+  const autoOpenedQuickStartRef = useRef<Set<string>>(new Set());
+
   useEffect(() => workspaceVM.init(), [workspaceVM]);
   useEffect(() => appearanceVM.init(), [appearanceVM]);
   useAppearanceDocumentSync({
@@ -134,8 +208,118 @@ export const App: React.FC = () => {
   });
   useLiquidInteractions({ specular: prefs.specular, motion: effectiveMotion });
 
+  // Enforce anti-spoiler Pure PL Lock if userRole is human_kp
+  useEffect(() => {
+    if (prefs.purePlLock && userRole === 'human_kp') {
+      workspaceVM.setUserRole('human_pl');
+    }
+  }, [prefs.purePlLock, userRole, workspaceVM]);
+
+  // Auto-open 30s QuickStartModal once on first visit when no live model/ACP is configured
+  const needsModelSetup = Boolean(describeModelSetupHint(modelConfig));
+  useEffect(() => {
+    if (!campaignId || !needsModelSetup) return;
+    if (autoOpenedQuickStartRef.current.has(campaignId)) return;
+    autoOpenedQuickStartRef.current.add(campaignId);
+    if (!isQuickStartDismissed(campaignId)) {
+      workspaceVM.openQuickStart();
+    }
+  }, [campaignId, needsModelSetup, workspaceVM]);
+
+  useEffect(() => {
+    saveDesktopLayout(desktopLayout);
+  }, [desktopLayout]);
+
+  const resetDesktopLayout = useCallback(() => {
+    setMaximizedPane(null);
+    setDesktopLayout({
+      weights: { ...DEFAULT_PANE_WEIGHTS },
+      collapsed: { stage: false, table: false, canvas: false },
+    });
+  }, []);
+
+  const toggleCollapsePane = useCallback((tab: MobileTabId) => {
+    setMaximizedPane((cur) => (cur === tab ? null : cur));
+    setDesktopLayout((prev) => {
+      const nextCollapsed = { ...prev.collapsed, [tab]: !prev.collapsed[tab] };
+      const openCount = MOBILE_TAB_ORDER.filter((id) => !nextCollapsed[id]).length;
+      if (openCount === 0) return prev;
+      return { ...prev, collapsed: nextCollapsed };
+    });
+  }, []);
+
+  const toggleMaximizePane = useCallback((tab: MobileTabId) => {
+    setDesktopLayout((prev) =>
+      prev.collapsed[tab]
+        ? { ...prev, collapsed: { ...prev.collapsed, [tab]: false } }
+        : prev
+    );
+    setMaximizedPane((cur) => (cur === tab ? null : tab));
+  }, []);
+
+  const startSplitterDrag = useCallback(
+    (splitterIdx: 0 | 1, e: React.PointerEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      const gridEl = desktopGridRef.current;
+      if (!gridEl) return;
+      const leftTab: MobileTabId = splitterIdx === 0 ? 'stage' : 'table';
+      const rightTab: MobileTabId = splitterIdx === 0 ? 'table' : 'canvas';
+      const startX = e.clientX;
+      const rect = gridEl.getBoundingClientRect();
+      const collapsedCount = MOBILE_TAB_ORDER.filter((t) => desktopLayout.collapsed[t]).length;
+      const availablePx = Math.max(480, rect.width - 20 - collapsedCount * 44 - 24);
+      const startWeights = { ...desktopLayout.weights };
+      const totalOpenWeight = MOBILE_TAB_ORDER.reduce(
+        (sum, t) => sum + (desktopLayout.collapsed[t] ? 0 : startWeights[t]),
+        0
+      );
+      const pxPerWeight = availablePx / Math.max(0.5, totalOpenWeight);
+      const minWeight = Math.max(0.35, 240 / pxPerWeight);
+
+      setDraggingSplitter(splitterIdx);
+
+      const onMove = (moveEv: PointerEvent) => {
+        const dx = moveEv.clientX - startX;
+        const deltaWeight = dx / pxPerWeight;
+        setDesktopLayout((prev) => {
+          if (prev.collapsed[leftTab] || prev.collapsed[rightTab]) return prev;
+          const pairSum = startWeights[leftTab] + startWeights[rightTab];
+          const clampedLeft = Math.max(
+            minWeight,
+            Math.min(pairSum - minWeight, startWeights[leftTab] + deltaWeight)
+          );
+          const clampedRight = Math.max(minWeight, pairSum - clampedLeft);
+          return {
+            ...prev,
+            weights: {
+              ...prev.weights,
+              [leftTab]: clampedLeft,
+              [rightTab]: clampedRight,
+            },
+          };
+        });
+      };
+
+      const onUp = () => {
+        setDraggingSplitter(null);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [desktopLayout]
+  );
+
+  const visibleRoleOptions = prefs.purePlLock
+    ? ROLE_OPTIONS.filter(([id]) => id !== 'human_kp')
+    : ROLE_OPTIONS;
+
   const [roleRef, roleRect] = useSlidingIndicator<HTMLDivElement>(
-    `${userRole}|${layoutMode}|${campaignId ?? ''}`
+    `${userRole}|${layoutMode}|${campaignId ?? ''}|${prefs.purePlLock ? 'locked' : 'free'}`
   );
   const mobileBodyRef = useRef<HTMLElement | null>(null);
   useSwipeNavigation(
@@ -200,6 +384,18 @@ export const App: React.FC = () => {
           <div className="topbar-right">
             {!isPortrait && (
               <>
+                {needsModelSetup && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={workspaceVM.openQuickStart}
+                    title="打开 30 秒开团向导，接入 OpenRouter / 本地 Ollama 或 ACP 智能体"
+                  >
+                    <Zap size={13} />
+                    30秒配置模型 / ACP
+                  </button>
+                )}
+
                 <div
                   className="segmented lg-segmented-live"
                   role="group"
@@ -215,7 +411,7 @@ export const App: React.FC = () => {
                       opacity: roleRect.ready ? 1 : 0,
                     }}
                   />
-                  {ROLE_OPTIONS.map(([id, label]) => (
+                  {visibleRoleOptions.map(([id, label]) => (
                     <button
                       key={id}
                       type="button"
@@ -227,6 +423,26 @@ export const App: React.FC = () => {
                     </button>
                   ))}
                 </div>
+
+                {prefs.purePlLock && (
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    onClick={() =>
+                      noticeVM.push({
+                        key: 'pure-pl-lock-hint',
+                        tone: 'info',
+                        title: '纯玩家防剧透已锁定',
+                        detail:
+                          '已隐藏 KP 幕后视角与绝密剧透；如需解锁，可在「项目设置 → 常规」或「外观与动效 ✨」中关闭。',
+                      })
+                    }
+                    title="纯玩家防剧透锁已开启，点击查看解锁方式"
+                  >
+                    <Lock size={13} />
+                    纯玩家防剧透
+                  </button>
+                )}
 
                 <button type="button" className="btn-quiet" onClick={workspaceVM.openRoster}>
                   <Users size={14} />
@@ -279,13 +495,62 @@ export const App: React.FC = () => {
         </header>
 
         {!isPortrait ? (
-          /* LAYOUT 1: Desktop / landscape 3-pane floating glass workbench */
-          <main className="workbench-desktop" aria-label="桌面端三区工作台">
-            {MOBILE_TAB_ORDER.map((tab) => (
-              <PaneErrorBoundary key={tab} paneName={PANE_NAMES[tab]}>
-                {renderPane(tab)}
-              </PaneErrorBoundary>
-            ))}
+          /* LAYOUT 1: Desktop / landscape 3-pane resizable / collapsible / maximizable floating glass workbench */
+          <main
+            ref={desktopGridRef}
+            className={`workbench-desktop is-resizable ${
+              draggingSplitter !== null ? 'is-resizing' : ''
+            } ${maximizedPane ? 'has-maximized-pane' : ''}`}
+            aria-label="桌面端三区工作台"
+            style={
+              {
+                '--lg-col-stage': desktopLayout.collapsed.stage
+                  ? '44px'
+                  : `minmax(240px, ${desktopLayout.weights.stage.toFixed(3)}fr)`,
+                '--lg-col-table': desktopLayout.collapsed.table
+                  ? '44px'
+                  : `minmax(260px, ${desktopLayout.weights.table.toFixed(3)}fr)`,
+                '--lg-col-canvas': desktopLayout.collapsed.canvas
+                  ? '44px'
+                  : `minmax(240px, ${desktopLayout.weights.canvas.toFixed(3)}fr)`,
+              } as React.CSSProperties
+            }
+          >
+            {MOBILE_TAB_ORDER.map((tab, idx) => {
+              const openCount = MOBILE_TAB_ORDER.filter((t) => !desktopLayout.collapsed[t]).length;
+              const paneControl: DesktopPaneLayoutControl = {
+                isCollapsed: desktopLayout.collapsed[tab],
+                isMaximized: maximizedPane === tab,
+                canCollapse: desktopLayout.collapsed[tab] || openCount > 1,
+                onToggleCollapse: () => toggleCollapsePane(tab),
+                onToggleMaximize: () => toggleMaximizePane(tab),
+              };
+              return (
+                <React.Fragment key={tab}>
+                  <PaneErrorBoundary paneName={PANE_NAMES[tab]}>
+                    {renderPane(tab, paneControl)}
+                  </PaneErrorBoundary>
+                  {idx < MOBILE_TAB_ORDER.length - 1 && (
+                    <button
+                      type="button"
+                      className={`lg-pane-splitter ${
+                        draggingSplitter === idx ? 'is-dragging' : ''
+                      }`}
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={
+                        idx === 0
+                          ? '拖拽调整人偶舞台区与玩家聊天室宽度（双击重置）'
+                          : '拖拽调整玩家聊天室与自定义画布宽度（双击重置）'
+                      }
+                      title="拖拽调整栏宽 · 双击恢复默认均分"
+                      onPointerDown={(e) => startSplitterDrag(idx as 0 | 1, e)}
+                      onDoubleClick={resetDesktopLayout}
+                    />
+                  )}
+                </React.Fragment>
+              );
+            })}
           </main>
         ) : (
           /* LAYOUT 2: Portrait single-pane shell with swipe + floating tab dock */
@@ -374,9 +639,23 @@ export const App: React.FC = () => {
                 <div className="lg-field">
                   <span className="lg-field-label">
                     <Eye size={13} /> 视角
+                    {prefs.purePlLock && (
+                      <span
+                        style={{
+                          marginLeft: 8,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          color: 'var(--safe)',
+                          fontSize: '0.75rem',
+                        }}
+                      >
+                        <Lock size={11} /> 纯玩家防剧透已锁
+                      </span>
+                    )}
                   </span>
                   <div className="lg-segment is-static" role="group" aria-label="视角切换">
-                    {ROLE_OPTIONS.map(([id, label]) => (
+                    {visibleRoleOptions.map(([id, label]) => (
                       <button
                         key={id}
                         type="button"
@@ -390,6 +669,14 @@ export const App: React.FC = () => {
                   </div>
                 </div>
                 <div className="lg-action-grid">
+                  <button
+                    type="button"
+                    className="lg-action-tile lg-ripple-host"
+                    onClick={runMenuAction(workspaceVM.openQuickStart)}
+                  >
+                    <Zap size={20} />
+                    <span>30秒快速配置</span>
+                  </button>
                   <button
                     type="button"
                     className="lg-action-tile lg-ripple-host"

@@ -1,10 +1,7 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
 import DOMPurify from 'dompurify';
-import 'katex/dist/katex.min.css';
 import { Check, Code2, Copy, Eye, ImageOff, Maximize2, X } from 'lucide-react';
 import type { AssetItem } from '../types/trpg';
 import {
@@ -19,6 +16,48 @@ export interface RichMarkdownProps {
   stripLegacyProtocolTags?: boolean;
   assets?: AssetItem[];
   className?: string;
+}
+
+const MATH_FENCE_RE = /(^|\n)(```[\s\S]*?\n```|~~~[\s\S]*?\n~~~)(?=\n|$)/g;
+const INLINE_CODE_RE = /`[^`\n]+`/g;
+const MATH_SYNTAX_RE = /\$\$|\$[^$\n]+\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/;
+
+function hasMathExpression(text: string): boolean {
+  if (!text || (!text.includes('$') && !text.includes('\\(') && !text.includes('\\['))) {
+    return false;
+  }
+  const withoutCode = text.replace(MATH_FENCE_RE, '$1').replace(INLINE_CODE_RE, '');
+  return MATH_SYNTAX_RE.test(withoutCode);
+}
+
+type PluginList = NonNullable<React.ComponentProps<typeof ReactMarkdown>['remarkPlugins']>;
+
+interface MathPluginBundle {
+  remarkMath: PluginList[number];
+  rehypeKatex: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']>[number];
+}
+
+let cachedMathPlugins: MathPluginBundle | null = null;
+let mathPluginsPromise: Promise<MathPluginBundle> | null = null;
+
+function loadMathPlugins(): Promise<MathPluginBundle> {
+  if (cachedMathPlugins) return Promise.resolve(cachedMathPlugins);
+  if (!mathPluginsPromise) {
+    mathPluginsPromise = Promise.all([
+      import('remark-math'),
+      import('rehype-katex'),
+      // @ts-expect-error -- CSS side-effect dynamic import is handled by Vite CSS code splitting
+      import('katex/dist/katex.min.css'),
+    ]).then(([remarkMathMod, rehypeKatexMod]) => {
+      const bundle: MathPluginBundle = {
+        remarkMath: remarkMathMod.default,
+        rehypeKatex: [rehypeKatexMod.default, { throwOnError: false, strict: false }],
+      };
+      cachedMathPlugins = bundle;
+      return bundle;
+    });
+  }
+  return mathPluginsPromise;
 }
 
 let mermaidInitialized = false;
@@ -331,6 +370,9 @@ class MarkdownErrorBoundary extends React.Component<
   }
 }
 
+const BASE_REMARK_PLUGINS: PluginList = [remarkGfm];
+const EMPTY_REHYPE_PLUGINS: NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']> = [];
+
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
   ({ content, variant = 'table', stripLegacyProtocolTags = false, assets, className = '' }) => {
     const processed = useMemo(
@@ -338,12 +380,42 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
       [content, stripLegacyProtocolTags, assets]
     );
 
+    const needsMath = useMemo(() => hasMathExpression(processed), [processed]);
+    const [mathPlugins, setMathPlugins] = useState<MathPluginBundle | null>(() =>
+      cachedMathPlugins
+    );
+
+    useEffect(() => {
+      if (!needsMath || mathPlugins) return;
+      let active = true;
+      loadMathPlugins()
+        .then((bundle) => {
+          if (active) setMathPlugins(bundle);
+        })
+        .catch(() => {
+          // Gracefully degrade to plain markdown without math if async chunk fails to load
+        });
+      return () => {
+        active = false;
+      };
+    }, [needsMath, mathPlugins]);
+
+    const remarkPlugins = useMemo<PluginList>(
+      () => (needsMath && mathPlugins ? [remarkGfm, mathPlugins.remarkMath] : BASE_REMARK_PLUGINS),
+      [needsMath, mathPlugins]
+    );
+
+    const rehypePlugins = useMemo<NonNullable<React.ComponentProps<typeof ReactMarkdown>['rehypePlugins']>>(
+      () => (needsMath && mathPlugins ? [mathPlugins.rehypeKatex] : EMPTY_REHYPE_PLUGINS),
+      [needsMath, mathPlugins]
+    );
+
     return (
       <MarkdownErrorBoundary fallbackText={content}>
         <div className={`rich-md is-${variant} ${className}`.trim()}>
           <ReactMarkdown
-            remarkPlugins={[remarkGfm, remarkMath]}
-            rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: false }]]}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
             components={{
               a: ({ href, children }) => (
                 <a

@@ -5,6 +5,7 @@ import {
   type ProjectManager,
 } from '../db/projectManager';
 import { ensureCampaignContextFiles } from '../engine/contextFiles';
+import type { AcpSessionHub } from '../acp';
 import type { PiPuppetHub } from '../engine/piPuppetHub';
 import type { PiSessionHub } from '../engine/piSessionHub';
 import {
@@ -13,12 +14,15 @@ import {
 } from '../engine/sharedAgentVault';
 import { nowLabel } from './context';
 import type { RealtimeHub } from './realtimeHub';
+import type { WorldBoxService } from './worldBoxService';
 
 export interface ProjectWatcherDeps {
   projects: ProjectManager;
   realtime: Pick<RealtimeHub, 'broadcastCampaign'>;
   piHub: Pick<PiSessionHub, 'disposeProject' | 'disposeAgent'>;
   piPuppetHub: Pick<PiPuppetHub, 'disposeProject' | 'disposePuppet' | 'syncPuppetStateHooks'>;
+  acpHub?: Pick<AcpSessionHub, 'disposeProject' | 'disposeParticipant'>;
+  worldBox?: Pick<WorldBoxService, 'reloadFromDisk'>;
   debounceMs?: number;
   suppressCooldownMs?: number;
 }
@@ -40,6 +44,8 @@ const IGNORED_SEGMENTS = new Set([
   '.pi',
   '.pi-sessions',
   '.pi-agent',
+  '.acp-sessions',
+  '.acp-session.json',
   'node_modules',
 ]);
 
@@ -103,6 +109,8 @@ export class ProjectWatcherService {
     PiPuppetHub,
     'disposeProject' | 'disposePuppet' | 'syncPuppetStateHooks'
   >;
+  private readonly acpHub?: Pick<AcpSessionHub, 'disposeProject' | 'disposeParticipant'>;
+  private readonly worldBox?: Pick<WorldBoxService, 'reloadFromDisk'>;
   private readonly debounceMs: number;
   private readonly suppressCooldownMs: number;
   private readonly unregisterSaveHooks: () => void;
@@ -120,6 +128,8 @@ export class ProjectWatcherService {
     this.realtime = deps.realtime;
     this.piHub = deps.piHub;
     this.piPuppetHub = deps.piPuppetHub;
+    this.acpHub = deps.acpHub;
+    this.worldBox = deps.worldBox;
     this.debounceMs = deps.debounceMs ?? 150;
     this.suppressCooldownMs = deps.suppressCooldownMs ?? 450;
 
@@ -284,6 +294,7 @@ export class ProjectWatcherService {
     let puppetsJsonChanged = false;
     let contextFilesChanged = false;
     let disposeKpOnly = false;
+    let worldBoxChanged = false;
 
     const touchedWidgetIds = new Set<string>();
     const touchedUploadImages = new Set<string>();
@@ -362,6 +373,10 @@ export class ProjectWatcherService {
         shouldReloadCampaign = true;
         continue;
       }
+      if (rel === 'worldbox/state.json' || /^worldbox\/[^/]+\.json$/.test(rel)) {
+        worldBoxChanged = true;
+        continue;
+      }
       const wsMatch = rel.match(/^players\/([^/]+)\/workspace\/(.+)$/);
       if (wsMatch) {
         touchedSharedWorkspace.push({ agentId: wsMatch[1], subPath: wsMatch[2] });
@@ -415,6 +430,23 @@ export class ProjectWatcherService {
     const skipSelfDisposeId = options?.source === 'agent_tool' ? options.actorAgentId : undefined;
     if (result.disposedAllAgents) {
       this.piHub.disposeProject(projectId, skipSelfDisposeId);
+      if (this.acpHub) {
+        try {
+          const campMeta = store.load();
+          for (const ag of campMeta.agents) {
+            if (ag.kind === 'human_pl') continue;
+            if (skipSelfDisposeId && ag.id === skipSelfDisposeId) continue;
+            void this.acpHub.disposeParticipant(
+              projectId,
+              ag.kind === 'kp' ? 'kp' : 'ai_pl',
+              ag.id,
+              { clearPersistedSession: true, projectDir: store.projectDir }
+            );
+          }
+        } catch {
+          void this.acpHub.disposeProject(projectId);
+        }
+      }
     } else {
       const uniqueDisposeAgents = new Set(result.disposedAgentIds);
       if (disposeKpOnly) {
@@ -429,20 +461,53 @@ export class ProjectWatcherService {
       for (const agId of uniqueDisposeAgents) {
         if (skipSelfDisposeId && agId === skipSelfDisposeId) continue;
         this.piHub.disposeAgent(projectId, agId);
+        if (this.acpHub) {
+          void this.acpHub.disposeParticipant(projectId, 'kp', agId, {
+            clearPersistedSession: true,
+            projectDir: store.projectDir,
+          });
+          void this.acpHub.disposeParticipant(projectId, 'ai_pl', agId, {
+            clearPersistedSession: true,
+            projectDir: store.projectDir,
+          });
+        }
       }
       result.disposedAgentIds = [...uniqueDisposeAgents];
     }
 
     if (result.disposedAllPuppets) {
       this.piPuppetHub.disposeProject(projectId);
+      if (this.acpHub) {
+        try {
+          const campMeta = store.load();
+          for (const p of campMeta.puppets) {
+            void this.acpHub.disposeParticipant(projectId, 'puppet', p.id, {
+              clearPersistedSession: true,
+              projectDir: store.projectDir,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
     } else if (result.disposedPuppetIds.length > 0) {
       const uniquePuppets = [...new Set(result.disposedPuppetIds)];
       for (const pid of uniquePuppets) {
         this.piPuppetHub.disposePuppet(projectId, pid);
+        if (this.acpHub) {
+          void this.acpHub.disposeParticipant(projectId, 'puppet', pid, {
+            clearPersistedSession: true,
+            projectDir: store.projectDir,
+          });
+        }
       }
       result.disposedPuppetIds = uniquePuppets;
     }
 
+    if (worldBoxChanged) {
+      result.handled = true;
+      this.worldBox?.reloadFromDisk(projectId);
+    }
     if (!shouldReloadCampaign && !contextFilesChanged) {
       return result;
     }

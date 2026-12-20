@@ -69,6 +69,13 @@ export class StageOrchestrator {
    */
   async publishStageEntry(params: PublishStageEntryParams): Promise<StageEntry> {
     const { camp, entry, excludePuppetId, excludeAgentId, bridgeLog } = params;
+    if (
+      entry.presentPuppetIds === undefined &&
+      camp.presentPuppetIds &&
+      camp.presentPuppetIds.length > 0
+    ) {
+      entry.presentPuppetIds = [...camp.presentPuppetIds];
+    }
     camp.stageEntries.push(entry);
     if (bridgeLog) {
       camp.bridgeLogs.push(bridgeLog);
@@ -195,9 +202,20 @@ export class StageOrchestrator {
 
     this.stageCascadeStopSet.delete(camp.id);
 
+    // Respect split-party scene presence: exclude absent puppets when `camp.presentPuppetIds` is set.
+    const effectiveExclude = new Set(excludePuppetIds);
+    const hasSplitParty = Boolean(camp.presentPuppetIds && camp.presentPuppetIds.length > 0);
+    if (hasSplitParty) {
+      const presentSet = new Set(camp.presentPuppetIds!);
+      for (const p of camp.puppets) {
+        if (!presentSet.has(p.id)) {
+          effectiveExclude.add(p.id);
+        }
+      }
+    }
+
     // Respect human `亲演` (manual) mode: do not hijack human's puppet during automatic reactions,
     // unless excluding it would leave zero eligible puppets on stage.
-    const effectiveExclude = new Set(excludePuppetIds);
     if (respectManualMode && camp.humanControlMode === 'manual' && humanPuppet) {
       const others = camp.puppets.filter(
         (p) => p.id !== humanPuppet.id && !effectiveExclude.has(p.id)
@@ -207,12 +225,16 @@ export class StageOrchestrator {
       }
     }
 
+    const eligibleCount = Math.max(
+      1,
+      camp.puppets.filter((p) => !effectiveExclude.has(p.id)).length
+    );
     const requestedBeats = maxBeats ?? maxPuppets;
     const cap = allowReentry
       ? Math.max(1, Math.min(20, Math.round(requestedBeats ?? 4)))
       : Math.max(
           1,
-          Math.min(requestedBeats ?? Math.min(4, camp.puppets.length), camp.puppets.length)
+          Math.min(requestedBeats ?? Math.min(4, eligibleCount), eligibleCount)
         );
     const effectiveRespectEarlyEnd = respectEarlyEnd ?? !allowReentry;
     const originBeat = narrationSummary;

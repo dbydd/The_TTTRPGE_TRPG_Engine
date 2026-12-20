@@ -1,3 +1,5 @@
+import type { WorldBoxView } from './worldbox/types';
+
 export type UserRole = 'human_pl' | 'human_kp' | 'spectator';
 export type GamePhase = 'ooc_discuss' | 'check_resolve' | 'stage_act' | 'free_banter';
 export type PuppetControlMode = 'director' | 'manual' | 'auto';
@@ -96,6 +98,10 @@ export interface LLMProtocolKnobs {
 
 export interface PuppetLLMConfig extends LLMProtocolKnobs {
   liveEnabled: boolean;
+  runMode?: 'llm_api' | 'acp';
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModeId?: string;
   api?: ModelApiProtocol;
   baseUrl: string;
   apiKey: string;
@@ -166,7 +172,10 @@ export interface PuppetCard {
 }
 
 export interface AgentLLMConfig extends LLMProtocolKnobs {
-  mode: 'demo' | 'openai_live' | 'pi_cli_live';
+  mode: 'demo' | 'openai_live' | 'pi_cli_live' | 'acp_live';
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModeId?: string;
   api?: ModelApiProtocol;
   baseUrl: string;
   apiKey: string;
@@ -293,6 +302,7 @@ export interface StageEntry {
   triggeredLoreIds: string[];
   modelUsed: string;
   location: string;
+  presentPuppetIds?: string[];
 }
 
 export interface ToolTraceStep {
@@ -540,11 +550,20 @@ export interface SystemOneConfig {
 export interface ModelRoutingConfig {
   providers?: ModelProviderConfig[];
   puppetLiveEnabled: boolean;
+  puppetRunMode?: 'llm_api' | 'acp';
+  puppetAcpCommand?: string;
+  puppetAcpArgs?: string[];
+  puppetAcpModel?: string;
+  puppetAcpModeId?: string;
   puppetApi?: ModelApiProtocol;
   puppetBaseUrl: string;
   puppetApiKey: string;
   puppetModel: string;
-  agentMode: 'demo' | 'magpie_live' | 'pi_cli_live';
+  agentMode: 'demo' | 'magpie_live' | 'pi_cli_live' | 'acp_live';
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModel?: string;
+  acpModeId?: string;
   agentApi?: ModelApiProtocol;
   agentBaseUrl: string;
   agentApiKey: string;
@@ -565,6 +584,8 @@ export interface ModelRoutingConfig {
   piSkills?: string[]; // Global Pi skill directories / SKILL.md paths
   inheritHostPiPlugins?: boolean; // Optional: also discover ~/.pi/agent extensions & skills
 }
+
+export type CampaignModelConfig = ModelRoutingConfig;
 
 export interface SceneBackdropConfig {
   imageUrl: string;
@@ -608,6 +629,34 @@ export interface CampaignSnapshot {
   humanControlMode?: PuppetControlMode;
   diceRuleset?: DiceRulesetId;
   sceneBackdrop?: SceneBackdropConfig | null;
+  presentPuppetIds?: string[];
+  worldBox?: WorldBoxView;
+}
+
+export interface LiveTextStreamEvent {
+  streamType: 'stage' | 'table';
+  streamId: string;
+  channelId?: string;
+  speakerId: string;
+  speakerName: string;
+  speakerKind: 'narrator' | 'pc' | 'npc' | 'kp' | 'ai_pl';
+  speakerAvatarUrl?: string;
+  presentPuppetIds?: string[];
+  delta?: string;
+  fullText: string;
+  done: boolean;
+  timestamp: string;
+}
+
+export interface UiAppearancePreferences {
+  motion: 'system' | 'full' | 'reduced';
+  glass: 'clear' | 'regular' | 'frosted' | 'solid';
+  foregroundOpacity: number;
+  ambient: 'aurora' | 'ember' | 'abyss' | 'off';
+  specular: boolean;
+  swipeNavigation: boolean;
+  haptics: boolean;
+  purePlLock?: boolean;
 }
 
 export type DiscoveredModelCategory =

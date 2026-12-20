@@ -9,25 +9,30 @@ import type { PiPuppetHub } from '../engine/piPuppetHub';
 import type {
   AgentLiveTraceEvent,
   CampaignSnapshot,
+  LiveTextStreamEvent,
   PiAgentProfile,
   UserRole,
   WidgetHostDispatchEvent,
 } from '../types';
 import {
   canReceiveAgentTrace,
+  canReceiveTextStream,
   parseViewerRole,
   projectCampaignForRole,
 } from './visibilityProjection';
+import type { WorldBoxService } from './worldBoxService';
 
 export interface RealtimeHubDeps {
   projects: ProjectManager;
   piPuppetHub: PiPuppetHub;
+  worldBox?: WorldBoxService;
 }
 
 export class RealtimeHub {
   readonly wsClients = new Map<ServerWebSocket<unknown>, UserRole>();
   private readonly projects: ProjectManager;
   private readonly piPuppetHub: PiPuppetHub;
+  private readonly worldBox?: WorldBoxService;
   private telemetryOverrideProvider?: (
     projectId: string,
     agentId: string
@@ -36,6 +41,7 @@ export class RealtimeHub {
   constructor(deps: RealtimeHubDeps) {
     this.projects = deps.projects;
     this.piPuppetHub = deps.piPuppetHub;
+    this.worldBox = deps.worldBox;
   }
 
   setTelemetryOverrideProvider(
@@ -79,8 +85,10 @@ export class RealtimeHub {
   buildPayload(viewerRole: UserRole = 'human_pl') {
     const store = this.projects.getStore();
     const rawCamp = this.enrichCampaign(store.load());
+    const worldBoxView = this.worldBox?.getView(rawCamp.id, viewerRole);
+    const campWithWorld = worldBoxView ? { ...rawCamp, worldBox: worldBoxView } : rawCamp;
     return {
-      campaign: projectCampaignForRole(rawCamp, viewerRole),
+      campaign: projectCampaignForRole(campWithWorld, viewerRole),
       checkpoints: store.listCheckpoints(),
       storage: store.getStorageSummary(),
     };
@@ -102,9 +110,13 @@ export class RealtimeHub {
     const encodeFor = (role: UserRole): string => {
       let cached = encodedByRole.get(role);
       if (!cached) {
+        const worldBoxView = this.worldBox?.getView(enrichedCamp.id, role);
+        const campWithWorld = worldBoxView
+          ? { ...enrichedCamp, worldBox: worldBoxView }
+          : enrichedCamp;
         cached = JSON.stringify({
           type: 'campaign_sync',
-          campaign: projectCampaignForRole(enrichedCamp, role),
+          campaign: projectCampaignForRole(campWithWorld, role),
           checkpoints,
           storage,
           notice,
@@ -161,6 +173,25 @@ export class RealtimeHub {
     });
     for (const [ws, role] of this.wsClients.entries()) {
       if (!canReceiveAgentTrace(camp, agentId, role)) continue;
+      try {
+        ws.send(payload);
+      } catch {
+        this.wsClients.delete(ws);
+      }
+    }
+  }
+
+  /**
+   * Broadcasts a live streaming text chunk (`stage` or `table`) to authorized WebSocket clients,
+   * strictly enforcing channel membership and split-party presence firewalls.
+   */
+  broadcastTextStream(camp: CampaignSnapshot, event: LiveTextStreamEvent): void {
+    const payload = JSON.stringify({
+      type: 'text_stream',
+      event,
+    });
+    for (const [ws, role] of this.wsClients.entries()) {
+      if (!canReceiveTextStream(camp, event, role)) continue;
       try {
         ws.send(payload);
       } catch {

@@ -137,6 +137,13 @@ export interface StageViewModel {
   stopStageCascade: () => Promise<void>;
   swipeEntry: (entryId: string, delta: number) => Promise<void>;
   regenerateEntry: (entryId: string) => Promise<void>;
+  editEntry: (entryId: string, text: string) => Promise<void>;
+  deleteEntry: (entryId: string, mode?: 'single' | 'truncate') => Promise<void>;
+  updateScene: (patch: {
+    location?: string;
+    currentTime?: string;
+    presentPuppetIds?: string[] | null;
+  }) => Promise<void>;
   clearRoundHighlights: () => void;
   dismissEntryHighlight: (entryId: string) => void;
 }
@@ -319,6 +326,26 @@ export function createStageViewModel(
     }
   };
 
+  const editEntry = async (entryId: string, text: string): Promise<void> => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const res = await repo.editStageEntry(entryId, trimmed);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const deleteEntry = async (
+    entryId: string,
+    mode: 'single' | 'truncate' = 'single'
+  ): Promise<void> => {
+    const res = await repo.deleteStageEntry(entryId, mode);
+    store.setState({ campaign: res.campaign });
+  };
+
+  const updateScene: StageViewModel['updateScene'] = async (patch) => {
+    const res = await repo.updateStageScene(patch);
+    store.setState({ campaign: res.campaign });
+  };
+
   const clearRoundHighlights = (): void => {
     clearStageRoundHighlights(store);
   };
@@ -335,6 +362,9 @@ export function createStageViewModel(
     stopStageCascade,
     swipeEntry,
     regenerateEntry,
+    editEntry,
+    deleteEntry,
+    updateScene,
     clearRoundHighlights,
     dismissEntryHighlight,
   };

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { normalizeModelRoutingAcpFields } from '../acp';
 import { exportCampaignLog, type ExportFormat } from '../engine/exporter';
 import { clearProjectHindsightBanks } from '../engine/hindsightRag';
 import {
@@ -10,6 +11,10 @@ import {
 import { jsonResponse } from '../http/responses';
 import { getHumanAgent, type ServerContext } from '../services/context';
 import { applySceneBackdropUpdate, type SceneBackdropPatch } from '../services/sceneBackdrop';
+import {
+  loadUiPreferencesForRole,
+  saveUiPreferencesForRole,
+} from '../services/uiPreferences';
 import { parseViewerRole, projectCampaignForRole } from '../services/visibilityProjection';
 import { PROJECT_SPEC_TEXT } from '../specDoc';
 import type {
@@ -117,8 +122,10 @@ export async function handleCampaignRoutes(
     const targetId = ctx.projects.getActiveProjectId();
     ctx.projectWatcher.suppressProject(targetId, 1000);
     const fresh = ctx.projects.resetProject();
+    ctx.worldBox?.resetProject(fresh.id);
     ctx.piHub.disposeProject(fresh.id);
     ctx.piPuppetHub.disposeProject(fresh.id);
+    await ctx.acpHub?.resetProjectSessions(fresh.id, ctx.projects.getStore(fresh.id).getProjectDir());
     ctx.campaignDirector.rehydrateProject(fresh.id, fresh);
     if (ctx.projectWatcher.getWatchedProjectId() === fresh.id) {
       ctx.projectWatcher.stopWatching();
@@ -145,6 +152,7 @@ export async function handleCampaignRoutes(
     const camp = store.load();
     ctx.piHub.disposeProject(camp.id);
     ctx.piPuppetHub.disposeProject(camp.id);
+    await ctx.acpHub?.disposeProject(camp.id);
 
     if (Array.isArray(settingsPatch.providers)) {
       const cleanedProviders: ModelProviderConfig[] = [];
@@ -174,6 +182,7 @@ export async function handleCampaignRoutes(
     }
 
     const nextModelConfig: ModelRoutingConfig = { ...camp.modelConfig, ...settingsPatch };
+    normalizeModelRoutingAcpFields(nextModelConfig, settingsPatch);
     if (nextModelConfig.agentApi !== undefined && !isValidModelProtocol(nextModelConfig.agentApi)) {
       delete nextModelConfig.agentApi;
     }
@@ -191,37 +200,77 @@ export async function handleCampaignRoutes(
           ? 'openai_live'
           : camp.modelConfig.agentMode === 'pi_cli_live'
             ? 'pi_cli_live'
-            : 'demo';
+            : camp.modelConfig.agentMode === 'acp_live'
+              ? 'acp_live'
+              : 'demo';
+      const effectiveModelLabel =
+        mappedMode === 'acp_live'
+          ? camp.modelConfig.acpModel || camp.modelConfig.acpCommand || 'omp'
+          : camp.modelConfig.agentModel;
       camp.agents = camp.agents.map((a) =>
         a.kind === 'human_pl'
           ? a
           : {
               ...a,
-              model: `${mappedMode} · ${camp.modelConfig.agentModel}`,
+              model: `${mappedMode} · ${effectiveModelLabel}`,
               llmConfig: {
                 ...a.llmConfig,
                 mode: mappedMode,
                 api: camp.modelConfig.agentApi,
                 baseUrl: camp.modelConfig.agentBaseUrl,
                 apiKey: camp.modelConfig.agentApiKey,
-                model: camp.modelConfig.agentModel,
+                model:
+                  mappedMode === 'acp_live'
+                    ? camp.modelConfig.acpModel || ''
+                    : camp.modelConfig.agentModel,
+                ...(mappedMode === 'acp_live'
+                  ? {
+                      ...(camp.modelConfig.acpCommand ? { acpCommand: camp.modelConfig.acpCommand } : {}),
+                      ...(camp.modelConfig.acpArgs ? { acpArgs: [...camp.modelConfig.acpArgs] } : {}),
+                      ...(camp.modelConfig.acpModeId ? { acpModeId: camp.modelConfig.acpModeId } : {}),
+                    }
+                  : {}),
               },
             }
       );
     }
     if (applyToAllPuppets) {
+      const isPuppetAcp = camp.modelConfig.puppetRunMode === 'acp';
+      const effectivePuppetAcpLabel =
+        camp.modelConfig.puppetAcpModel ||
+        camp.modelConfig.puppetAcpCommand ||
+        camp.modelConfig.acpCommand ||
+        'omp';
       camp.puppets = camp.puppets.map((p) => ({
         ...p,
-        modelLabel: camp.modelConfig.puppetLiveEnabled
-          ? `Live · ${camp.modelConfig.puppetModel}`
-          : camp.modelConfig.puppetModel,
+        modelLabel: isPuppetAcp
+          ? `ACP · ${effectivePuppetAcpLabel}`
+          : camp.modelConfig.puppetLiveEnabled
+            ? `Live · ${camp.modelConfig.puppetModel}`
+            : camp.modelConfig.puppetModel,
         llmConfig: {
           ...p.llmConfig,
           liveEnabled: camp.modelConfig.puppetLiveEnabled,
+          ...(camp.modelConfig.puppetRunMode ? { runMode: camp.modelConfig.puppetRunMode } : {}),
+          ...(isPuppetAcp
+            ? {
+                ...(camp.modelConfig.puppetAcpCommand
+                  ? { acpCommand: camp.modelConfig.puppetAcpCommand }
+                  : {}),
+                ...(camp.modelConfig.puppetAcpArgs
+                  ? { acpArgs: [...camp.modelConfig.puppetAcpArgs] }
+                  : {}),
+                ...(camp.modelConfig.puppetAcpModeId
+                  ? { acpModeId: camp.modelConfig.puppetAcpModeId }
+                  : {}),
+              }
+            : {}),
           api: camp.modelConfig.puppetApi,
           baseUrl: camp.modelConfig.puppetBaseUrl,
           apiKey: camp.modelConfig.puppetApiKey,
-          model: camp.modelConfig.puppetModel,
+          model: isPuppetAcp
+            ? camp.modelConfig.puppetAcpModel || ''
+            : camp.modelConfig.puppetModel,
         },
       }));
     }
@@ -297,6 +346,29 @@ export async function handleCampaignRoutes(
     });
   }
 
+  // ---- Per-Viewer UI Preferences (<project-dir>/ui-preferences.json, excluded from checkpoints) ----
+  if (pathname === '/api/ui/preferences') {
+    const store = ctx.projects.getStore();
+    const prefRole = parseViewerRole(
+      req.headers.get('x-tttrpge-role') || url.searchParams.get('role')
+    );
+    if (req.method === 'GET') {
+      const preferences = loadUiPreferencesForRole(store.getProjectDir(), prefRole);
+      return jsonResponse({ preferences });
+    }
+    if (req.method === 'PUT') {
+      const rawBody = (await req.json().catch(() => ({}))) as {
+        preferences?: unknown;
+      };
+      const payload =
+        rawBody && typeof rawBody === 'object' && 'preferences' in rawBody
+          ? rawBody.preferences
+          : rawBody;
+      const preferences = saveUiPreferencesForRole(store.getProjectDir(), prefRole, payload);
+      return jsonResponse({ preferences });
+    }
+  }
+
   // ---- Checkpoints ----
   if (req.method === 'POST' && pathname === '/api/checkpoints') {
     const store = ctx.projects.getStore();
@@ -315,13 +387,17 @@ export async function handleCampaignRoutes(
     const campBefore = store.load();
     ctx.piHub.disposeProject(campBefore.id);
     ctx.piPuppetHub.disposeProject(campBefore.id);
+    await ctx.acpHub?.resetProjectSessions(campBefore.id, store.getProjectDir());
     const restored = store.restoreCheckpoint(restoreMatch[1]);
     if (!restored) return jsonResponse({ error: '存档点不存在' }, 404);
+    ctx.worldBox?.onProjectCheckpointRestored(restored.id);
     ctx.campaignDirector.rehydrateProject(restored.id, restored);
     const hydratedCamp = store.load();
+    const worldBoxView = ctx.worldBox?.getView(hydratedCamp.id, viewerRole);
+    const campWithWorld = worldBoxView ? { ...hydratedCamp, worldBox: worldBoxView } : hydratedCamp;
     ctx.realtime.broadcastCampaign(hydratedCamp);
     return jsonResponse({
-      campaign: projectCampaignForRole(hydratedCamp, viewerRole),
+      campaign: projectCampaignForRole(campWithWorld, viewerRole),
       checkpoints: store.listCheckpoints(),
     });
   }

@@ -3,6 +3,14 @@
  * Registers the embedded `quickjs-wasi/quickjs.wasm` asset with `@earendil-works/pi-coding-agent`
  * BEFORE starting the server so `codemode` & MCP sandboxes work seamlessly inside `/$bunfs`.
  */
+const relayFlagIdx = Bun.argv.indexOf('--acp-mcp-relay');
+if (relayFlagIdx >= 0) {
+  const targetUrl = Bun.argv[relayFlagIdx + 1] || '';
+  const { runStdioMcpRelay } = await import('./acp/stdioMcpRelay');
+  await runStdioMcpRelay(targetUrl);
+  process.exit(0);
+}
+
 import fs from 'node:fs';
 import path from 'node:path';
 import { CodemodeSandbox, loadQuickJSWasm } from '@earendil-works/pi-codemode';

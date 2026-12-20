@@ -19,6 +19,12 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import {
+  resolveAgentAcpConfig,
+  shouldUseAcpForAgent,
+  type AcpSessionHub,
+  type TrpgMcpToolDefinition,
+} from '../acp';
 import type { ProjectStore } from '../db/projectManager';
 import type {
   AuthoritativeRollOutcome,
@@ -27,12 +33,15 @@ import type {
   PendingCheckSpec,
 } from '../services/diceMaidenService';
 import { applySceneBackdropUpdate } from '../services/sceneBackdrop';
+import type { WorldBoxService } from '../services/worldBoxService';
+import type { WorldBoxVisibility } from '../worldbox/types';
 import type {
   AgentLiveTraceEvent,
   AgentPiMcpServerDiagnostic,
   CampaignSnapshot,
   ChatChannel,
   DirectorFrameSnapshot,
+  LiveTextStreamEvent,
   PiAgentProfile,
   PuppetCard,
   StageEntry,
@@ -165,6 +174,10 @@ export interface PiHubHostCallbacks {
     params: { messageId: string; channelId: string; actorName: string; skill: string }
   ) => void;
   broadcastWidgetEvent?: (event: WidgetHostDispatchEvent) => void;
+  broadcastTextStream?: (camp: CampaignSnapshot, event: LiveTextStreamEvent) => void;
+  worldBox?: WorldBoxService;
+  acpHub?: AcpSessionHub;
+  getMcpUrlBase?: () => string;
 }
 
 export interface AgentCapabilityDiagnostic {
@@ -246,6 +259,21 @@ interface ManagedSession {
   liveDraftText: string;
   activeToolName: string | null;
   lastStreamBroadcastAt: number;
+  cachedCampForStream?: CampaignSnapshot;
+  activeTextStream?: {
+    streamType: 'stage' | 'table';
+    streamId: string;
+    channelId?: string;
+    speakerId: string;
+    speakerName: string;
+    speakerKind: 'narrator' | 'kp' | 'ai_pl';
+    speakerAvatarUrl?: string;
+    presentPuppetIds?: string[];
+    lastText: string;
+    lastSentAt: number;
+    toolCallIndex?: number;
+    toolName?: string;
+  };
   isCompacting: boolean;
   compactionBeforeTokens?: number;
   lastCompactionAt?: string;
@@ -469,6 +497,7 @@ function computeConfigFingerprint(
 export class PiSessionHub {
   private sessions = new Map<string, ManagedSession>();
   private creating = new Map<string, Promise<ManagedSession>>();
+  private activeAcpRuns = new Map<string, Set<AbortController>>();
   private host: PiHubHostCallbacks;
 
   constructor(host: PiHubHostCallbacks) {
@@ -492,6 +521,21 @@ export class PiSessionHub {
         this.sessions.delete(k);
       }
     }
+    if (this.host.acpHub) {
+      if (!exceptAgentId) {
+        void this.host.acpHub.disposeProject(projectId);
+      } else {
+        for (const s of this.host.acpHub.listActiveSessions()) {
+          if (
+            s.projectId === projectId &&
+            s.participantKind !== 'puppet' &&
+            s.participantId !== exceptAgentId
+          ) {
+            void this.host.acpHub.disposeParticipant(projectId, s.participantKind, s.participantId);
+          }
+        }
+      }
+    }
   }
 
   disposeAgent(projectId: string, agentId: string): void {
@@ -507,6 +551,10 @@ export class PiSessionHub {
       }
       this.sessions.delete(k);
     }
+    if (this.host.acpHub) {
+      void this.host.acpHub.disposeParticipant(projectId, 'kp', agentId);
+      void this.host.acpHub.disposeParticipant(projectId, 'ai_pl', agentId);
+    }
   }
 
   async abortChannelRuns(projectId: string, channelId: string): Promise<void> {
@@ -514,6 +562,17 @@ export class PiSessionHub {
     for (const managed of this.sessions.values()) {
       if (managed.projectId === projectId && managed.activeChannelId === channelId) {
         tasks.push(managed.session.abort().catch(() => {}));
+      }
+    }
+    const acpKey = `${projectId}:${channelId}`;
+    const controllers = this.activeAcpRuns.get(acpKey);
+    if (controllers) {
+      for (const ctrl of controllers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
       }
     }
     await Promise.all(tasks);
@@ -742,6 +801,14 @@ export class PiSessionHub {
       ...(agent.sharedRef?.sharedId
         ? [`- **跨团共享人物卡引用**：已挂载共享身份 \`${agent.sharedRef.sharedId}\`（AGENTS.md、持久 Pi 会话、专属表情包与共享记忆将跨战役同步）`]
         : []),
+      ...(() => {
+        const wbCtx = this.host.worldBox?.getPromptContext(
+          camp.id,
+          agent.kind === 'kp' ? 'kp' : 'player',
+          agent.id
+        );
+        return wbCtx ? ['', wbCtx] : [];
+      })(),
     ].join('\n');
   }
 
@@ -1126,6 +1193,10 @@ export class PiSessionHub {
             camp,
           });
           const stageId = `stage-pi-${Date.now()}`;
+          const inheritedPresentIds =
+            camp.presentPuppetIds && camp.presentPuppetIds.length > 0
+              ? Array.from(new Set([...camp.presentPuppetIds, targetPuppet.id]))
+              : undefined;
           const stageEntry: StageEntry = {
             id: stageId,
             speakerId: targetPuppet.id,
@@ -1141,6 +1212,7 @@ export class PiSessionHub {
             ephemeralDirection: params.intent,
             activeSwipe: 0,
             swipes: perf.swipes,
+            ...(inheritedPresentIds ? { presentPuppetIds: inheritedPresentIds } : {}),
           };
           camp.stageEntries.push(stageEntry);
           host.saveCampaign(projectId, camp);
@@ -1524,6 +1596,17 @@ export class PiSessionHub {
             primaryActorName: Type.Optional(
               Type.String({ description: '可选：最优先率先接戏的主焦点角色名' })
             ),
+            presentPuppetIds: Type.Optional(
+              Type.Array(Type.String(), {
+                description:
+                  '可选：分队分镜在场角色 ID 或名字列表。传非空数组则切换为仅这些角色在场（其他分队隔离不可见）；传空数组 [] 恢复全员同场',
+              })
+            ),
+            presentPuppets: Type.Optional(
+              Type.Array(Type.String(), {
+                description: 'presentPuppetIds 的别名，支持直接传角色名或 ID',
+              })
+            ),
           }),
           execute: async (_id, params) => {
             const camp = host.loadCampaign(projectId);
@@ -1538,6 +1621,43 @@ export class PiSessionHub {
             }
             if (params.location?.trim()) camp.currentLocation = params.location.trim();
 
+            const rawPresentInput =
+              params.presentPuppetIds !== undefined
+                ? params.presentPuppetIds
+                : params.presentPuppets;
+            if (rawPresentInput !== undefined) {
+              if (rawPresentInput.length === 0) {
+                delete camp.presentPuppetIds;
+              } else {
+                const resolvedIds = Array.from(
+                  new Set(
+                    rawPresentInput
+                      .map((token) => {
+                        const t = token.trim();
+                        if (!t) return null;
+                        const exact = camp.puppets.find(
+                          (p) => p.id === t || p.name === t
+                        );
+                        if (exact) return exact.id;
+                        const partial = camp.puppets.find(
+                          (p) => p.name.includes(t) || t.includes(p.name)
+                        );
+                        return partial ? partial.id : null;
+                      })
+                      .filter((x): x is string => Boolean(x))
+                  )
+                );
+                if (resolvedIds.length > 0) {
+                  camp.presentPuppetIds = resolvedIds;
+                }
+              }
+            }
+
+            const activePresentIds =
+              camp.presentPuppetIds && camp.presentPuppetIds.length > 0
+                ? [...camp.presentPuppetIds]
+                : undefined;
+
             const stageId = `stage-kp-${Date.now()}`;
             const stageEntry: StageEntry = {
               id: stageId,
@@ -1550,6 +1670,7 @@ export class PiSessionHub {
               triggeredLoreIds: [],
               activeSwipe: 0,
               swipes: [params.narration.trim()],
+              ...(activePresentIds ? { presentPuppetIds: activePresentIds } : {}),
             };
             camp.stageEntries.push(stageEntry);
             host.saveCampaign(projectId, camp);
@@ -2010,6 +2131,337 @@ export class PiSessionHub {
                 },
               ],
               details: { action: 'restore', checkpointId: meta.id, label: meta.label } as Record<string, unknown>,
+            };
+          },
+        })
+      );
+      if (host.worldBox) {
+        tools.push(
+          defineTool({
+            name: 'kp_worldbox',
+            label: 'KP WorldBox 真实沙盘控制',
+            description:
+              '【KP专属】经由 TTTRPGE 单例 stdio 桥控制真 WorldBox 沙盘与世界叠加层：inspect 查看全知视图；connect/probe 只读连接探测；sync 同步实机生态并生成差分编年史；pause/resume/set_speed/dismiss_window 控时间；import_blueprint/build_blueprint/load_native_archive 导入蓝图、隔离空槽重建或快载原生存档（严格保护 save1..5）；paint_tile/spawn/invoke_power 施展神力；save_world/load_world 存读隔离存档（战役隔离目录走 bytes_b64）；reveal_region/toggle_spotlight/add_chronicle/update_rules 管理战争迷雾、聚光灯绑定与叠加法则。',
+            promptSnippet:
+              'kp_worldbox: 【KP】操控真 WorldBox 沙盘与世界叠加层（连接探测/同步编年史/暂停倍速/导入重建蓝图/神力/隔离存读档/揭雾与聚光灯）',
+            parameters: Type.Object({
+              action: Type.Union(
+                [
+                  Type.Literal('inspect'),
+                  Type.Literal('connect'),
+                  Type.Literal('probe'),
+                  Type.Literal('sync'),
+                  Type.Literal('pause'),
+                  Type.Literal('resume'),
+                  Type.Literal('set_speed'),
+                  Type.Literal('dismiss_window'),
+                  Type.Literal('import_blueprint'),
+                  Type.Literal('build_blueprint'),
+                  Type.Literal('load_native_archive'),
+                  Type.Literal('paint_tile'),
+                  Type.Literal('spawn'),
+                  Type.Literal('invoke_power'),
+                  Type.Literal('save_world'),
+                  Type.Literal('load_world'),
+                  Type.Literal('reveal_region'),
+                  Type.Literal('toggle_spotlight'),
+                  Type.Literal('add_chronicle'),
+                  Type.Literal('update_rules'),
+                ],
+                { description: 'WorldBox 沙盘操作类型' }
+              ),
+              speedId: Type.Optional(Type.String({ description: 'set_speed 的速度 ID，如 x1/x2/x5/x10/slow_mo' })),
+              sourcePath: Type.Optional(Type.String({ description: 'import_blueprint 的蓝图路径（默认项目相对 worldbox/blueprint.json）' })),
+              archiveRelPath: Type.Optional(Type.String({ description: 'load_native_archive 的项目内原生存档路径（默认 worldbox/blueprint.wbox）' })),
+              bindingsRelPath: Type.Optional(Type.String({ description: 'load_native_archive 的原生绑定校验文件路径（默认 worldbox/blueprint.bindings.json）' })),
+            preferredSlot: Type.Optional(Type.String({ description: 'build_blueprint / save_world 首选空槽（严格禁写 save1..5）' })),
+            dryRun: Type.Optional(Type.Boolean({ description: 'build_blueprint 仅预演槽位与操作数、不碰实机' })),
+            x: Type.Optional(Type.Number({ description: '左下原点坐标 x' })),
+            y: Type.Optional(Type.Number({ description: '左下原点坐标 y' })),
+            radius: Type.Optional(Type.Number({ description: 'paint_tile(0..200) 或 invoke_power(1..50) 半径' })),
+            tileId: Type.Optional(Type.String({ description: 'paint_tile 地面 tile_id' })),
+            topId: Type.Optional(Type.String({ description: 'paint_tile 地表 top_id' })),
+            entityId: Type.Optional(Type.String({ description: 'spawn 资产 ID，如 human/civ_fox/crocodile' })),
+            count: Type.Optional(Type.Number({ description: 'spawn 数量 1..100' })),
+            powerId: Type.Optional(Type.String({ description: 'invoke_power 神力 ID' })),
+            checkpointName: Type.Optional(Type.String({ description: 'save_world / load_world 存档节点名' })),
+            regionId: Type.Optional(Type.String({ description: 'reveal_region / add_chronicle 目标区域 ID' })),
+            visibility: Type.Optional(
+              Type.Union([Type.Literal('public'), Type.Literal('discovered'), Type.Literal('kp_only')], {
+                description: '可见性等级',
+              })
+            ),
+            viewers: Type.Optional(Type.Array(Type.String(), { description: '揭雾目标查看者 ID 列表，默认 ["human_pl"]' })),
+            bindingId: Type.Optional(Type.String({ description: 'toggle_spotlight 目标绑定实体 ID' })),
+            locked: Type.Optional(Type.Boolean({ description: 'toggle_spotlight 锁定开关' })),
+            title: Type.Optional(Type.String({ description: 'add_chronicle 标题' })),
+            detail: Type.Optional(Type.String({ description: 'add_chronicle 正文' })),
+            calendar: Type.Optional(Type.String({ description: 'update_rules 纪年文本' })),
+            eraTags: Type.Optional(Type.Array(Type.String(), { description: 'update_rules 时代标签' })),
+            activeConditions: Type.Optional(Type.Array(Type.String(), { description: 'update_rules 当前法则/天象标签' })),
+          }),
+          execute: async (_id, params) => {
+            const wb = host.worldBox;
+            if (!wb) {
+              return {
+                content: [{ type: 'text', text: 'WorldBox 沙盘服务当前未启用。' }],
+                details: { ok: false, error: 'worldbox_disabled' } as Record<string, unknown>,
+              };
+            }
+            try {
+              switch (params.action) {
+                case 'inspect': {
+                  const view = wb.getKpView(projectId);
+                  const summary = wb.getPromptContext(projectId, 'kp', 'human_kp') ||
+                    `WorldBox 沙盘尚未初始化（连接=${view.connectionStatus}）。可先调用 import_blueprint 或 connect。`;
+                  recordTrace('kp_worldbox', `查看沙盘 T=${view.tick} (${view.connectionStatus})`);
+                  return {
+                    content: [{ type: 'text', text: summary }],
+                    details: { action: 'inspect', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'connect': {
+                  const view = await wb.connect(projectId);
+                  recordTrace('kp_worldbox', `连接 WorldBox MCP (${view.connectionStatus})`);
+                  return {
+                    content: [{ type: 'text', text: `已连接 WorldBox MCP（只读握手完成，Tick=${view.tick}，工具数=${view.capabilities?.tools.length ?? 0}）。` }],
+                    details: { action: 'connect', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'probe': {
+                  const view = await wb.probeReadOnly(projectId);
+                  recordTrace('kp_worldbox', `只读探测 T=${view.tick}`);
+                  return {
+                    content: [{ type: 'text', text: `只读探测完成：Tick=${view.tick}，尺寸=${view.mapDimensions?.width ?? 0}×${view.mapDimensions?.height ?? 0}，暂停=${view.paused}。` }],
+                    details: { action: 'probe', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'sync': {
+                  const { view, newEvents } = await wb.syncSnapshot(projectId, { force: true, sampleRegions: true });
+                  recordTrace('kp_worldbox', `同步差分 T=${view.tick} (+${newEvents.length} 编年史)`);
+                  return {
+                    content: [
+                      {
+                        type: 'text',
+                        text: `已同步 WorldBox 快照（T=${view.tick}，人口=${view.worldState?.populationAlive ?? 0}，王国=${view.kingdoms.length}，城池=${view.cities.length}，新增涌现编年史=${newEvents.length} 条）。`,
+                      },
+                    ],
+                    details: { action: 'sync', newEvents, worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'pause':
+                case 'resume':
+                case 'dismiss_window': {
+                  const view = await wb.controlSimulation(projectId, { action: params.action });
+                  recordTrace('kp_worldbox', `控制 ${params.action}`);
+                  return {
+                    content: [{ type: 'text', text: `已执行 ${params.action}（当前暂停=${view.paused}，T=${view.tick}）。` }],
+                    details: { action: params.action, worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'set_speed': {
+                  const speedId = String(params.speedId || 'x1').trim();
+                  const view = await wb.controlSimulation(projectId, { action: 'set_speed', speedId });
+                  recordTrace('kp_worldbox', `调速 ${speedId}`);
+                  return {
+                    content: [{ type: 'text', text: `已设置 WorldBox 流速为 ${speedId}。` }],
+                    details: { action: 'set_speed', speedId, worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'import_blueprint': {
+                  const view = await wb.importBlueprint(projectId, {
+                    sourcePath: params.sourcePath,
+                    allowExternalAbsolute: true,
+                  });
+                  recordTrace('kp_worldbox', `导入蓝图 ${view.title}`);
+                  return {
+                    content: [{ type: 'text', text: `已导入蓝图「${view.title}」至 ${view.blueprintPath}（区域=${view.regions.length}，地标=${view.landmarks.length}，地形笔触=${view.terrainOpCount}）。` }],
+                    details: { action: 'import_blueprint', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'build_blueprint': {
+                  const res = await wb.buildFromBlueprint(projectId, {
+                    preferredSlot: params.preferredSlot,
+                    dryRun: params.dryRun === true,
+                  });
+                  recordTrace('kp_worldbox', `${res.dryRun ? '预演' : '重建'}蓝图 -> ${res.allocatedSlot}`);
+                  return {
+                    content: [
+                      {
+                        type: 'text',
+                        text: res.dryRun
+                          ? `蓝图重建预演：将使用隔离空槽「${res.allocatedSlot}」（地形 ${res.stats.terrainOps} 笔，生态 ${res.stats.powerOps} 笔，生灵 ${res.stats.spawns} 组），未触碰实机。`
+                          : `已在隔离空槽「${res.allocatedSlot}」完成蓝图重建并存盘（${res.savedPath ?? res.allocatedSlot}），绑定锚点 ${res.stats.bindingsCreated} 项。`,
+                      },
+                    ],
+                    details: { action: 'build_blueprint', ...res } as Record<string, unknown>,
+                  };
+                }
+                case 'load_native_archive': {
+                  const res = await wb.loadNativeArchive(projectId, {
+                    archiveRelPath: params.archiveRelPath,
+                    bindingsRelPath: params.bindingsRelPath,
+                  });
+                  recordTrace('kp_worldbox', `原生存档加载 ${res.archiveRelPath} (${res.bindingsAdopted} 绑定)`);
+                  return {
+                    content: [
+                      {
+                        type: 'text',
+                        text: `已通过 bytes_b64 校验并加载原生存档 ${res.archiveRelPath}（sha256=${res.sha256.slice(0, 12)}…，接管原生绑定 ${res.bindingsAdopted} 项，T=${res.view.tick}）。`,
+                      },
+                    ],
+                    details: { action: 'load_native_archive', ...res } as Record<string, unknown>,
+                  };
+                }
+                case 'paint_tile': {
+                  const res = await wb.executeGodAction(projectId, {
+                    type: 'paint_tile',
+                    x: params.x ?? 0,
+                    y: params.y ?? 0,
+                    tileId: params.tileId,
+                    topId: params.topId,
+                    radius: params.radius ?? 0,
+                  });
+                  recordTrace('kp_worldbox', `绘制地形 (${params.x},${params.y})`);
+                  return {
+                    content: [{ type: 'text', text: `已在 (${params.x},${params.y}) 绘制地形 ${params.tileId ?? ''}${params.topId ? `/${params.topId}` : ''}（半径 ${params.radius ?? 0}）。` }],
+                    details: { action: 'paint_tile', result: res.result } as Record<string, unknown>,
+                  };
+                }
+                case 'spawn': {
+                  const res = await wb.executeGodAction(projectId, {
+                    type: 'spawn',
+                    entityId: String(params.entityId || 'human'),
+                    x: params.x ?? 0,
+                    y: params.y ?? 0,
+                    count: params.count ?? 1,
+                  });
+                  recordTrace('kp_worldbox', `投放 ${params.entityId} ×${params.count ?? 1}`);
+                  return {
+                    content: [{ type: 'text', text: `已在 (${params.x},${params.y}) 投放 ${params.entityId} ×${params.count ?? 1}。` }],
+                    details: { action: 'spawn', result: res.result } as Record<string, unknown>,
+                  };
+                }
+                case 'invoke_power': {
+                  const res = await wb.executeGodAction(projectId, {
+                    type: 'invoke_power',
+                    powerId: String(params.powerId || ''),
+                    x: params.x ?? 0,
+                    y: params.y ?? 0,
+                    radius: params.radius,
+                  });
+                  recordTrace('kp_worldbox', `降下神力 ${params.powerId}`);
+                  return {
+                    content: [{ type: 'text', text: `已在 (${params.x},${params.y}) 触发神力 ${params.powerId}。` }],
+                    details: { action: 'invoke_power', result: res.result } as Record<string, unknown>,
+                  };
+                }
+                case 'save_world': {
+                  const res = await wb.saveWorld(projectId, {
+                    name: params.checkpointName,
+                    preferredSlot: params.preferredSlot,
+                  });
+                  recordTrace('kp_worldbox', `保存世界 -> ${res.slotOrPath}`);
+                  return {
+                    content: [{ type: 'text', text: `已将当前 WorldBox 状态保存至受保护的隔离存档「${res.slotOrPath}」。` }],
+                    details: { action: 'save_world', slotOrPath: res.slotOrPath } as Record<string, unknown>,
+                  };
+                }
+                case 'load_world': {
+                  const view = await wb.loadWorld(projectId, {
+                    checkpointName: params.checkpointName,
+                    pathOrSlot: params.preferredSlot,
+                  });
+                  recordTrace('kp_worldbox', `读档 ${params.checkpointName ?? params.preferredSlot}`);
+                  return {
+                    content: [{ type: 'text', text: `已读取 WorldBox 存档（当前 T=${view.tick}）。` }],
+                    details: { action: 'load_world', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'reveal_region': {
+                  const view = wb.setRegionVisibility(projectId, String(params.regionId || ''), {
+                    visibility: params.visibility as WorldBoxVisibility | undefined,
+                    addViewers: params.viewers ?? ['human_pl'],
+                  });
+                  recordTrace('kp_worldbox', `更新区域迷雾 ${params.regionId}`);
+                  return {
+                    content: [{ type: 'text', text: `已更新区域「${params.regionId}」战争迷雾状态。` }],
+                    details: { action: 'reveal_region', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'toggle_spotlight': {
+                  const view = wb.toggleSpotlight(
+                    projectId,
+                    String(params.bindingId || ''),
+                    params.locked !== false
+                  );
+                  recordTrace('kp_worldbox', `聚光灯 ${params.bindingId} = ${params.locked !== false}`);
+                  return {
+                    content: [{ type: 'text', text: `已${params.locked !== false ? '锁定' : '解除'}绑定人物「${params.bindingId}」的聚光灯状态。` }],
+                    details: { action: 'toggle_spotlight', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'add_chronicle': {
+                  const view = wb.addChronicleNote(projectId, {
+                    title: String(params.title || ''),
+                    detail: String(params.detail || ''),
+                    regionId: params.regionId,
+                    visibility: (params.visibility as WorldBoxVisibility | undefined) ?? 'public',
+                    revealedTo: params.viewers,
+                  });
+                  recordTrace('kp_worldbox', `记录编年史 ${params.title}`);
+                  return {
+                    content: [{ type: 'text', text: `已记入世界编年史「${params.title}」。` }],
+                    details: { action: 'add_chronicle', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+                case 'update_rules': {
+                  const view = wb.updateOverlayRules(projectId, {
+                    calendar: params.calendar,
+                    eraTags: params.eraTags,
+                    activeConditions: params.activeConditions,
+                  });
+                  recordTrace('kp_worldbox', `更新叠加规则`);
+                  return {
+                    content: [{ type: 'text', text: `已更新 TTTRPGE 世界叠加规则（纪年=${view.overlayRules.calendar}）。` }],
+                    details: { action: 'update_rules', worldBox: view } as Record<string, unknown>,
+                  };
+                }
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              return {
+                content: [{ type: 'text', text: `kp_worldbox 操作被拒绝：${msg}` }],
+                details: { ok: false, error: msg } as Record<string, unknown>,
+              };
+            }
+          },
+        })
+        );
+      }
+    } else if (host.worldBox) {
+      tools.push(
+        defineTool({
+          name: 'pl_worldbox_chronicle',
+          label: '查看世界见闻（战争迷雾视角）',
+          description:
+            '【玩家只读】查看当前战争迷雾下你本人已知的世界地域、地标、可见人物动向与公开/已获知编年史。绝不返回 KP 隐情或全局画面。',
+          promptSnippet: 'pl_worldbox_chronicle: 【只读】查看战争迷雾下本人已知的世界地域、人物动向与编年史',
+          parameters: Type.Object({}),
+          execute: async () => {
+            const wb = host.worldBox;
+            if (!wb) {
+              return {
+                content: [{ type: 'text', text: '当前战役未启用世界沙盘。' }],
+                details: { ok: false } as Record<string, unknown>,
+              };
+            }
+            const view = wb.getFogView(projectId, agent.id, false);
+            const text = wb.getPromptContext(projectId, 'player', agent.id) || '当前尚无已开启的世界见闻。';
+            recordTrace('pl_worldbox_chronicle', `查询战争迷雾见闻 (可见区域=${view.visibleRegions.length})`);
+            return {
+              content: [{ type: 'text', text }],
+              details: { worldBox: view } as Record<string, unknown>,
             };
           },
         })
@@ -2823,11 +3275,170 @@ export class PiSessionHub {
     return String(result).slice(0, 600);
   }
 
+  private emitAgentTextStream(
+    managed: ManagedSession,
+    opts: {
+      streamType: 'stage' | 'table';
+      channelId?: string;
+      fullText: string;
+      delta?: string;
+      toolCallIndex?: number;
+      toolName?: string;
+      force?: boolean;
+    }
+  ): void {
+    if (!this.host.broadcastTextStream) return;
+    const cleaned = opts.fullText.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trimStart();
+    if (!cleaned) return;
+
+    const camp = managed.cachedCampForStream || this.host.loadCampaign(managed.projectId);
+    managed.cachedCampForStream = camp;
+    const agent = camp.agents.find((a) => a.id === managed.agentId);
+    if (!agent) return;
+
+    const now = Date.now();
+    const cur = managed.activeTextStream;
+    const sameStream =
+      cur &&
+      cur.streamType === opts.streamType &&
+      cur.toolCallIndex === opts.toolCallIndex &&
+      cur.toolName === opts.toolName &&
+      cur.channelId === opts.channelId;
+
+    if (cur && !sameStream) {
+      this.finishAgentTextStream(managed);
+    }
+
+    if (sameStream && cur) {
+      if (cleaned === cur.lastText) return;
+      if (!opts.force && now - cur.lastSentAt < 40) return;
+      cur.lastText = cleaned;
+      cur.lastSentAt = now;
+      this.host.broadcastTextStream(camp, {
+        streamType: cur.streamType,
+        streamId: cur.streamId,
+        channelId: cur.channelId,
+        speakerId: cur.speakerId,
+        speakerName: cur.speakerName,
+        speakerKind: cur.speakerKind,
+        speakerAvatarUrl: cur.speakerAvatarUrl,
+        presentPuppetIds: cur.presentPuppetIds,
+        delta: opts.delta,
+        fullText: cleaned,
+        done: false,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const isNarrator = opts.streamType === 'stage' && opts.toolName === 'kp_narrate';
+    const nextStream = {
+      streamType: opts.streamType,
+      streamId: `${opts.streamType}-stream-${managed.agentId}-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      channelId: opts.streamType === 'table' ? opts.channelId || managed.activeChannelId : undefined,
+      speakerId: agent.id,
+      speakerName: isNarrator ? '旁白 · KP' : agent.name,
+      speakerKind: (isNarrator ? 'narrator' : agent.kind === 'kp' ? 'kp' : 'ai_pl') as
+        | 'narrator'
+        | 'kp'
+        | 'ai_pl',
+      speakerAvatarUrl: isNarrator ? undefined : agent.avatarUrl,
+      presentPuppetIds:
+        opts.streamType === 'stage' && camp.presentPuppetIds && camp.presentPuppetIds.length > 0
+          ? [...camp.presentPuppetIds]
+          : undefined,
+      lastText: cleaned,
+      lastSentAt: now,
+      toolCallIndex: opts.toolCallIndex,
+      toolName: opts.toolName,
+    };
+    managed.activeTextStream = nextStream;
+    this.host.broadcastTextStream(camp, {
+      streamType: nextStream.streamType,
+      streamId: nextStream.streamId,
+      channelId: nextStream.channelId,
+      speakerId: nextStream.speakerId,
+      speakerName: nextStream.speakerName,
+      speakerKind: nextStream.speakerKind,
+      speakerAvatarUrl: nextStream.speakerAvatarUrl,
+      presentPuppetIds: nextStream.presentPuppetIds,
+      delta: opts.delta,
+      fullText: cleaned,
+      done: false,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  private finishAgentTextStream(managed: ManagedSession): void {
+    const cur = managed.activeTextStream;
+    if (!cur) return;
+    managed.activeTextStream = undefined;
+    if (!this.host.broadcastTextStream) return;
+    try {
+      const camp = managed.cachedCampForStream || this.host.loadCampaign(managed.projectId);
+      this.host.broadcastTextStream(camp, {
+        streamType: cur.streamType,
+        streamId: cur.streamId,
+        channelId: cur.channelId,
+        speakerId: cur.speakerId,
+        speakerName: cur.speakerName,
+        speakerKind: cur.speakerKind,
+        speakerAvatarUrl: cur.speakerAvatarUrl,
+        presentPuppetIds: cur.presentPuppetIds,
+        fullText: cur.lastText,
+        done: true,
+        timestamp: new Date().toISOString(),
+      });
+    } catch {
+      // ignore stream finalize error
+    }
+  }
+
   private handleSessionEvent(managed: ManagedSession, ev: AgentSessionEvent): void {
     // Handle high-frequency streaming deltas in-memory before any disk loadCampaign()!
     if (ev.type === 'message_update') {
       const ame = ev.assistantMessageEvent;
       if (!ame) return;
+
+      if (ame.type === 'toolcall_start' || ame.type === 'toolcall_delta' || ame.type === 'toolcall_end') {
+        const block = (
+          ame.partial as {
+            content?: Array<{ type?: string; name?: string; arguments?: Record<string, unknown> }>;
+          } | undefined
+        )?.content?.[ame.contentIndex];
+        if (block?.type === 'toolCall') {
+          if (block.name === 'post_table_message') {
+            const body = typeof block.arguments?.body === 'string' ? block.arguments.body : '';
+            const chId =
+              typeof block.arguments?.channelId === 'string' && block.arguments.channelId.trim()
+                ? block.arguments.channelId.trim()
+                : managed.activeChannelId;
+            if (body) {
+              this.emitAgentTextStream(managed, {
+                streamType: 'table',
+                channelId: chId,
+                fullText: body,
+                toolCallIndex: ame.contentIndex,
+                toolName: 'post_table_message',
+                force: ame.type === 'toolcall_end',
+              });
+            }
+          } else if (block.name === 'kp_narrate') {
+            const narration =
+              typeof block.arguments?.narration === 'string' ? block.arguments.narration : '';
+            if (narration) {
+              this.emitAgentTextStream(managed, {
+                streamType: 'stage',
+                fullText: narration,
+                toolCallIndex: ame.contentIndex,
+                toolName: 'kp_narrate',
+                force: ame.type === 'toolcall_end',
+              });
+            }
+          }
+        }
+        return;
+      }
 
       if (ame.type === 'thinking_start') {
         if (managed.liveThinkingText.trim()) {
@@ -2894,6 +3505,14 @@ export class PiSessionHub {
         if (managed.liveDraftText.length > 12000) {
           managed.liveDraftText = managed.liveDraftText.slice(-12000);
         }
+        if (!managed.activeTextStream || !managed.activeTextStream.toolName) {
+          this.emitAgentTextStream(managed, {
+            streamType: 'table',
+            channelId: managed.activeChannelId,
+            fullText: managed.liveDraftText,
+            delta: ame.delta,
+          });
+        }
         const now = Date.now();
         if (now - managed.lastStreamBroadcastAt >= 200) {
           managed.lastStreamBroadcastAt = now;
@@ -2913,6 +3532,14 @@ export class PiSessionHub {
       if (ame.type === 'text_end') {
         const finalText = (ame.content || '').trim();
         if (finalText) {
+          if (!managed.activeTextStream || !managed.activeTextStream.toolName) {
+            this.emitAgentTextStream(managed, {
+              streamType: 'table',
+              channelId: managed.activeChannelId,
+              fullText: finalText,
+              force: true,
+            });
+          }
           managed.lastStreamBroadcastAt = Date.now();
           this.pushLiveTraceEvent(
             managed,
@@ -2929,10 +3556,12 @@ export class PiSessionHub {
     }
 
     const camp = this.host.loadCampaign(managed.projectId);
+    managed.cachedCampForStream = camp;
     const agent = camp.agents.find((a) => a.id === managed.agentId);
     if (!agent) return;
 
     if (ev.type === 'agent_start') {
+      this.finishAgentTextStream(managed);
       managed.currentRunTraces = [];
       managed.currentRunPostedMessageIds = [];
       managed.liveThinkingText = '';
@@ -2983,6 +3612,9 @@ export class PiSessionHub {
       );
     } else if (ev.type === 'tool_execution_end') {
       managed.activeToolName = null;
+      if (ev.toolName === 'post_table_message' || ev.toolName === 'kp_narrate') {
+        this.finishAgentTextStream(managed);
+      }
       const pending = [...managed.currentRunSteps].reverse().find((s) => !s.done);
       if (pending) pending.done = true;
 
@@ -3215,7 +3847,10 @@ export class PiSessionHub {
         text: noticeText,
         targetTab: 'table',
       });
+    } else if (ev.type === 'agent_end') {
+      this.finishAgentTextStream(managed);
     } else if (ev.type === 'agent_settled') {
+      this.finishAgentTextStream(managed);
       managed.activeToolName = null;
       this.pushLiveTraceEvent(managed, {
         kind: 'settled',
@@ -3426,7 +4061,16 @@ export class PiSessionHub {
     const aiAgents = camp.agents.filter(
       (a) => a.kind !== 'human_pl' && a.id !== excludeAgentId && a.llmConfig.mode !== 'demo'
     );
+    const hasSplitParty = Boolean(entry.presentPuppetIds && entry.presentPuppetIds.length > 0);
     for (const ag of aiAgents) {
+      if (
+        hasSplitParty &&
+        ag.kind === 'ai_pl' &&
+        ag.boundPuppetId &&
+        !entry.presentPuppetIds!.includes(ag.boundPuppetId)
+      ) {
+        continue;
+      }
       const speakerLabel = formatStageSpeakerForAi(camp, entry, ag);
       const content = [
         `[📺 戏内舞台文字直播（IC 虚构演出，非桌边发言） · 舞台地点：${entry.location} · 戏内时间 ${camp.currentTime}]`,
@@ -3461,7 +4105,16 @@ export class PiSessionHub {
     const aiAgents = camp.agents.filter(
       (a) => a.kind !== 'human_pl' && a.llmConfig.mode !== 'demo'
     );
+    const hasSplitParty = Boolean(entry.presentPuppetIds && entry.presentPuppetIds.length > 0);
     for (const ag of aiAgents) {
+      if (
+        hasSplitParty &&
+        ag.kind === 'ai_pl' &&
+        ag.boundPuppetId &&
+        !entry.presentPuppetIds!.includes(ag.boundPuppetId)
+      ) {
+        continue;
+      }
       const speakerLabel = formatStageSpeakerForAi(camp, entry, ag);
       const content = [
         `[📺 戏内舞台版本修订 · 舞台地点：${entry.location} · 戏内时间 ${camp.currentTime}]`,
@@ -3505,6 +4158,16 @@ export class PiSessionHub {
     forcePostIfUnposted?: boolean;
   }): Promise<{ postedMessageIds: string[]; failed: boolean; errorText?: string }> {
     const { projectId, agentId, channelId, customType, content, details, forcePostIfUnposted } = params;
+
+    // Route ACP-enabled agents directly through AcpSessionHub + role-isolated TRPG MCP tools
+    if (this.host.acpHub) {
+      const initialCamp = this.host.loadCampaign(projectId);
+      const initialAgent = initialCamp.agents.find((a) => a.id === agentId);
+      if (initialAgent && shouldUseAcpForAgent(initialAgent, initialCamp)) {
+        return this.runAgentTurnViaAcp(params, initialCamp, initialAgent);
+      }
+    }
+
     const managed = await this.getOrCreateSession(projectId, agentId);
     managed.activeChannelId = channelId;
     managed.currentRunTraces = [];
@@ -3532,16 +4195,20 @@ export class PiSessionHub {
     }
 
     const executeOnce = async (): Promise<{ ok: boolean; errorMsg?: string; lastAssistantText: string }> => {
-      await managed.session.sendCustomMessage(
-        {
-          customType,
-          content,
-          display: true,
-          details: { channelId, ...(details || {}) },
-        },
-        { triggerTurn: true, deliverAs: 'followUp' }
-      );
-      await managed.session.waitForIdle();
+      try {
+        await managed.session.sendCustomMessage(
+          {
+            customType,
+            content,
+            display: true,
+            details: { channelId, ...(details || {}) },
+          },
+          { triggerTurn: true, deliverAs: 'followUp' }
+        );
+        await managed.session.waitForIdle();
+      } finally {
+        this.finishAgentTextStream(managed);
+      }
 
       const lastAsst = [...managed.session.messages]
         .reverse()
@@ -3743,5 +4410,361 @@ export class PiSessionHub {
       }
     }
     return { postedMessageIds: posted, failed: false };
+  }
+
+  /**
+   * Executes one OOC agent turn (KP or AI PL) over ACP v1 via `AcpSessionHub` and
+   * the per-session token-isolated Streamable HTTP / stdio-relay TRPG MCP bridge.
+   */
+  private async runAgentTurnViaAcp(
+    params: {
+      projectId: string;
+      agentId: string;
+      channelId: string;
+      customType: string;
+      content: string | (TextContent | ImageContent)[];
+      details?: Record<string, unknown>;
+      forcePostIfUnposted?: boolean;
+    },
+    camp: CampaignSnapshot,
+    agent: PiAgentProfile
+  ): Promise<{ postedMessageIds: string[]; failed: boolean; errorText?: string }> {
+    const acpHub = this.host.acpHub!;
+    const { projectId, agentId, channelId, content } = params;
+    const store = this.host.getStore(projectId);
+    const projectDir = store.getProjectDir();
+    const acpConfig = resolveAgentAcpConfig(agent, camp);
+    const mcpUrlBase = this.host.getMcpUrlBase?.() || 'http://127.0.0.1:3490';
+    const participantKind: 'kp' | 'ai_pl' = agent.kind === 'kp' ? 'kp' : 'ai_pl';
+    const bashEnabled = isAgentBashEnabled(agent, camp);
+
+    const promptText =
+      typeof content === 'string'
+        ? content
+        : content
+            .filter((c): c is TextContent => c.type === 'text' && typeof c.text === 'string')
+            .map((c) => c.text)
+            .join('\n');
+
+    const promptImages = Array.isArray(content)
+      ? content
+          .filter((c): c is ImageContent => c.type === 'image' && typeof c.data === 'string')
+          .map((img) => ({
+            mimeType: img.mimeType || 'image/png',
+            dataBase64: img.data,
+          }))
+      : undefined;
+
+    const acpShim = {
+      activeChannelId: channelId,
+      currentRunTraces: [] as ToolTraceStep[],
+      currentRunPostedMessageIds: [] as string[],
+      currentRunCalledTools: [] as string[],
+      currentRunMutatedPaths: [] as string[],
+      currentRunPromptText: promptText,
+      currentRunCheckBatchId: undefined as string | undefined,
+      pendingRewindCheckpointId: undefined as string | undefined,
+      session: {
+        sessionManager: {
+          getBranch: () => [],
+        },
+      },
+    };
+    const shimRef = { current: acpShim as unknown as ManagedSession };
+
+    const abortController = new AbortController();
+    const acpChannelKey = `${projectId}:${channelId}`;
+    let abortSet = this.activeAcpRuns.get(acpChannelKey);
+    if (!abortSet) {
+      abortSet = new Set();
+      this.activeAcpRuns.set(acpChannelKey, abortSet);
+    }
+    abortSet.add(abortController);
+
+    const rawTools = this.buildCustomTools(projectId, agent, shimRef);
+    const mcpTools: TrpgMcpToolDefinition[] = rawTools
+      .filter((t) => t.name !== 'search_my_history' && t.name !== 'read_my_history')
+      .map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: JSON.parse(
+          JSON.stringify(t.parameters ?? { type: 'object', properties: {} })
+        ) as Record<string, unknown>,
+        execute: async (args) => {
+          acpShim.currentRunCalledTools.push(t.name);
+          const execResult = await (
+            t.execute as (
+              id: string,
+              toolParams: Record<string, unknown>,
+              signal?: AbortSignal,
+              onUpdate?: unknown,
+              ctx?: unknown
+            ) => Promise<{ content?: Array<{ type?: string; text?: string }>; isError?: boolean }>
+          )(`acp-mcp-${Date.now().toString(36)}`, args, abortController.signal, undefined, undefined);
+
+          const blocks = Array.isArray(execResult?.content)
+            ? execResult.content
+                .filter(
+                  (b): b is { type: 'text'; text: string } =>
+                    b?.type === 'text' && typeof b.text === 'string'
+                )
+                .map((b) => ({ type: 'text' as const, text: b.text }))
+            : [];
+          return {
+            content: blocks.length > 0 ? blocks : [{ type: 'text' as const, text: 'OK' }],
+            ...(execResult?.isError ? { isError: true } : {}),
+          };
+        },
+      }));
+
+    const ch = camp.channels.find((c) => c.id === channelId) || camp.channels[0];
+    this.host.broadcastActivity(
+      camp,
+      agent.id,
+      'thinking',
+      `ACP (${acpConfig.command}) 推演中...`,
+      [
+        { label: `连接 ACP 智能体 (${acpConfig.command})`, done: true },
+        { label: `挂载隔离领域 MCP 工具 (${mcpTools.length} 个)`, done: true },
+        { label: `在频道「${ch?.name || channelId}」推演回应`, done: false },
+      ],
+      channelId
+    );
+    this.host.onAgentTraceEvent?.(projectId, agentId, {
+      id: `acp-turn-start-${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      kind: 'turn_start',
+      summary: `ACP 回合启动 (${acpConfig.command}${acpConfig.model ? ` · ${acpConfig.model}` : ''})`,
+    });
+
+    const streamId = `table-acp-${agent.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const speakerKind: 'kp' | 'ai_pl' = participantKind;
+    let lastStreamText = '';
+    let lastStreamSentAt = 0;
+    let streamedAny = false;
+    let lastThoughtTraceAt = 0;
+
+    const emitTableStream = (fullText: string, done: boolean, delta?: string) => {
+      if (!this.host.broadcastTextStream) return;
+      const latestCamp = this.host.loadCampaign(projectId);
+      this.host.broadcastTextStream(latestCamp, {
+        streamType: 'table',
+        streamId,
+        channelId,
+        speakerId: agent.id,
+        speakerName: agent.name,
+        speakerKind,
+        speakerAvatarUrl: agent.avatarUrl,
+        delta,
+        fullText,
+        done,
+        timestamp: new Date().toISOString(),
+      });
+    };
+
+    const fullPrompt = [
+      promptText,
+      `[ACP 频道提示] 你当前位于频道「${ch?.name || channelId}」(channelId=${channelId})，剧情时间 ${camp.currentTime}，地点「${camp.currentLocation}」。如需发言请优先调用 \`post_table_message(channelId="${channelId}", body="...")\`；若直接输出文本回复，系统也会在未调用发消息工具时自动发布到本频道。`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      let acpResult;
+      try {
+        acpResult = await acpHub.runParticipantPrompt({
+          ctx: {
+            projectId,
+            projectDir,
+            participantKind,
+            participantId: agent.id,
+            participantName: agent.name,
+            agentProfile: agent,
+            campaignLoader: () => this.host.loadCampaign(projectId),
+            bashEnabled,
+          },
+          config: acpConfig,
+          mcpUrlBase,
+          tools: mcpTools,
+          promptText: fullPrompt,
+          images: promptImages,
+          abortSignal: abortController.signal,
+          onTextDelta: (delta, fullText) => {
+            const cleaned = fullText.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
+            if (!cleaned || cleaned === lastStreamText) return;
+            const now = Date.now();
+            if (now - lastStreamSentAt >= 40) {
+              lastStreamSentAt = now;
+              lastStreamText = cleaned;
+              streamedAny = true;
+              emitTableStream(cleaned, false, delta);
+            }
+          },
+          onThoughtDelta: (_delta, fullThought) => {
+            const now = Date.now();
+            if (now - lastThoughtTraceAt < 180) return;
+            lastThoughtTraceAt = now;
+            this.host.onAgentTraceEvent?.(projectId, agentId, {
+              id: `acp-think-${now.toString(36)}`,
+              timestamp: new Date().toISOString(),
+              kind: 'thinking',
+              summary: fullThought.slice(-140).replace(/\s+/g, ' ').trim() || '思考中...',
+              detail: fullThought.slice(-1200),
+            });
+          },
+          onToolTrace: (step) => {
+            this.host.onAgentTraceEvent?.(projectId, agentId, {
+              id: `acp-tool-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+              timestamp: new Date().toISOString(),
+              kind: 'tool_end',
+              toolName: step.tool,
+              summary: step.summary,
+            });
+            const exists = acpShim.currentRunTraces.some(
+              (t) => t.tool === step.tool && t.summary === step.summary
+            );
+            if (!exists) {
+              acpShim.currentRunTraces.push(step);
+            }
+          },
+          onHostFileWritten: (absPath) => {
+            const rel = resolveProjectRelativePosix(projectDir, projectDir, absPath);
+            if (rel.ok && rel.relPosix) {
+              acpShim.currentRunMutatedPaths.push(rel.relPosix);
+              this.host.onAgentFileMutated?.(projectId, agentId, rel.relPosix);
+            }
+          },
+        });
+      } finally {
+        if (streamedAny) {
+          emitTableStream(lastStreamText, true);
+        } else if (this.host.broadcastTextStream) {
+          emitTableStream('', true);
+        }
+      }
+
+      const finalText = acpResult.text
+        .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
+        .replace(new RegExp(`^(?:\\*{1,2})?${agent.name}(?:\\s*[：:])\\s*(?:\\*{1,2})?\\s*`), '')
+        .trim();
+
+      // If ACP agent didn't call `post_table_message` but returned non-empty text, publish it cleanly
+      // (avoiding duplicate posting if `post_table_message` already posted in this turn).
+      if (acpShim.currentRunPostedMessageIds.length === 0 && finalText) {
+        const latestCamp = this.host.loadCampaign(projectId);
+        const liveAgent = latestCamp.agents.find((a) => a.id === agentId);
+        const liveCh = latestCamp.channels.find((c) => c.id === channelId) || latestCamp.channels[0];
+        if (liveAgent && liveCh) {
+          const msgId = `ooc-acp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+          const msg: TableMessage = {
+            id: msgId,
+            channel: liveCh.id,
+            authorId: liveAgent.id,
+            authorName: liveAgent.name,
+            authorAvatarUrl: liveAgent.avatarUrl,
+            authorKind: participantKind,
+            roleHint:
+              liveCh.kind === 'dm'
+                ? '私聊回应'
+                : liveAgent.kind === 'kp'
+                  ? '主持人'
+                  : `控 ${liveAgent.boundPuppetName}`,
+            timestamp: nowTime(),
+            isWhisper: liveCh.kind !== 'main',
+            body: finalText,
+            toolTrace:
+              acpShim.currentRunTraces.length > 0 ? [...acpShim.currentRunTraces] : undefined,
+            retryContext: {
+              promptText,
+              responderId: liveAgent.id,
+            },
+          };
+          latestCamp.tableMessages.push(msg);
+          liveAgent.activityState = 'idle';
+          liveAgent.activityChannelId = undefined;
+          liveAgent.activitySteps = undefined;
+          liveAgent.activityStartedAt = undefined;
+          liveAgent.status = `ACP · ${acpConfig.model || acpConfig.command}`;
+          this.host.saveCampaign(projectId, latestCamp);
+          this.host.broadcastCampaign(latestCamp);
+          acpShim.currentRunPostedMessageIds.push(msgId);
+          await this.injectTableMessageToPeers(projectId, msg, { triggerTurn: false });
+        }
+      } else {
+        const latestCamp = this.host.loadCampaign(projectId);
+        const liveAgent = latestCamp.agents.find((a) => a.id === agentId);
+        if (liveAgent) {
+          liveAgent.activityState = 'idle';
+          liveAgent.activityChannelId = undefined;
+          liveAgent.activitySteps = undefined;
+          liveAgent.activityStartedAt = undefined;
+          liveAgent.status = `ACP · ${acpConfig.model || acpConfig.command}`;
+          this.host.saveCampaign(projectId, latestCamp);
+          this.host.broadcastCampaign(latestCamp);
+        }
+      }
+
+      this.host.onAgentTraceEvent?.(projectId, agentId, {
+        id: `acp-settled-${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        kind: 'settled',
+        summary: `ACP 回合完成 (${acpResult.stopReason})`,
+      });
+
+      if (acpShim.pendingRewindCheckpointId) {
+        await acpHub.resetProjectSessions(projectId, projectDir);
+      }
+
+      return {
+        postedMessageIds: [...acpShim.currentRunPostedMessageIds],
+        failed: false,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const latestCamp = this.host.loadCampaign(projectId);
+      const liveAgent = latestCamp.agents.find((a) => a.id === agentId);
+      const liveCh = latestCamp.channels.find((c) => c.id === channelId) || latestCamp.channels[0];
+      const errId = `ooc-acp-err-${Date.now()}`;
+      if (liveAgent && liveCh) {
+        liveAgent.activityState = 'error';
+        liveAgent.activityChannelId = undefined;
+        liveAgent.activitySteps = undefined;
+        liveAgent.activityStartedAt = undefined;
+        liveAgent.status = 'ACP 调用异常';
+        latestCamp.tableMessages.push({
+          id: errId,
+          channel: liveCh.id,
+          authorId: liveAgent.id,
+          authorName: liveAgent.name,
+          authorAvatarUrl: liveAgent.avatarUrl,
+          authorKind: participantKind,
+          roleHint: liveAgent.kind === 'kp' ? '主持人' : `控 ${liveAgent.boundPuppetName}`,
+          timestamp: nowTime(),
+          isWhisper: liveCh.kind !== 'main',
+          body: `【ACP 智能体调用失败】${liveAgent.name} (${acpConfig.command}) 报错：${errMsg}。可点下方「手动重试」或在「项目设置」检查 ACP 命令配置。`,
+          toolTrace: [{ tool: 'acp_session_error', summary: errMsg.slice(0, 140) }],
+          failed: true,
+          retryContext: {
+            promptText,
+            responderId: liveAgent.id,
+          },
+        });
+        this.host.saveCampaign(projectId, latestCamp);
+        this.host.broadcastCampaign(latestCamp);
+      }
+      this.host.onAgentTraceEvent?.(projectId, agentId, {
+        id: `acp-err-${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        kind: 'settled',
+        summary: `ACP 回合异常: ${errMsg.slice(0, 120)}`,
+        isError: true,
+      });
+      return { postedMessageIds: [errId], failed: true, errorText: errMsg };
+    } finally {
+      abortSet.delete(abortController);
+      if (abortSet.size === 0) {
+        this.activeAcpRuns.delete(acpChannelKey);
+      }
+    }
   }
 }

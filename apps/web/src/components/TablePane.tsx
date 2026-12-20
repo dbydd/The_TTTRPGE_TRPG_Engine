@@ -12,9 +12,11 @@ import {
   Loader2,
   Map as MapIcon,
   Minimize2,
+  Pencil,
   Plus,
   Radio,
   RotateCcw,
+  Scissors,
   Send,
   Smile,
   Square,
@@ -43,8 +45,12 @@ import {
   formatUsdCost,
   getContextBarTone,
 } from './AgentTelemetryPopover';
+import {
+  PaneWindowControls,
+  type DesktopPaneLayoutControl,
+} from './liquid/PaneWindowControls';
 
-export const TablePane: React.FC = () => {
+export const TablePane: React.FC<{ paneLayout?: DesktopPaneLayoutControl }> = ({ paneLayout }) => {
   const tableVM = useTableViewModel();
   const layoutMode = useAppearanceSelector((s) => s.layoutMode);
   const canvasVM = useCanvasViewModel();
@@ -57,9 +63,15 @@ export const TablePane: React.FC = () => {
     freeChatRunning: s.freeChatRunning,
     isBusy: s.isBusy,
     roundNewTableMessageIds: s.roundNewTableMessageIds,
+    activeTableStreams: s.activeTableStreams,
   }));
 
   const [draft, setDraft] = useState('');
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editMsgDraft, setEditMsgDraft] = useState('');
+  const [savingMsgEdit, setSavingMsgEdit] = useState(false);
+  const [confirmTruncateMsgId, setConfirmTruncateMsgId] = useState<string | null>(null);
+  const lastPreemptAtRef = useRef<number>(0);
   const [openTraces, setOpenTraces] = useState<Record<string, boolean>>({});
   const [channelModalOpen, setChannelModalOpen] = useState(false);
   const [groupName, setGroupName] = useState('');
@@ -137,6 +149,10 @@ export const TablePane: React.FC = () => {
   const view = deriveTableViewState(state);
   const campaignId = state.campaign?.id ?? '';
   const scrollScopeKey = campaignId ? `${campaignId}::${state.activeChannelId}` : '';
+  const activeChannelStreams = Object.values(state.activeTableStreams).filter(
+    (ev) => (ev.channelId || 'main') === (view.currentChannel?.id || state.activeChannelId || 'main')
+  );
+  const tableStreamFootprint = activeChannelStreams.reduce((acc, ev) => acc + ev.fullText.length, 0);
   const prevLenRef = useRef<number>(view.visibleMessages.length);
   const [elapsedTick, setElapsedTick] = useState(0);
 
@@ -196,21 +212,33 @@ export const TablePane: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scrollScopeKey]);
 
-  // Effect 2: smooth scroll when new messages arrive or agents begin working
+  // Effect 2: smooth scroll when new messages arrive, agents begin working, or streams advance
   useEffect(() => {
     if (
       view.visibleMessages.length > prevLenRef.current ||
-      view.activeWorkingAgents.length > 0
+      view.activeWorkingAgents.length > 0 ||
+      activeChannelStreams.length > 0
     ) {
       const el = scrollRef.current;
       if (el) {
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220;
+        if (view.visibleMessages.length > prevLenRef.current || nearBottom) {
+          el.scrollTo({
+            top: el.scrollHeight,
+            behavior: activeChannelStreams.length > 0 ? 'auto' : 'smooth',
+          });
+        }
       } else {
         listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }
     }
     prevLenRef.current = view.visibleMessages.length;
-  }, [view.visibleMessages.length, view.activeWorkingAgents.length]);
+  }, [
+    view.visibleMessages.length,
+    view.activeWorkingAgents.length,
+    activeChannelStreams.length,
+    tableStreamFootprint,
+  ]);
 
   useEffect(() => {
     if (!stickerOpen) return;
@@ -545,43 +573,106 @@ export const TablePane: React.FC = () => {
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  const handleSaveMessageEdit = async (messageId: string) => {
+    if (!editMsgDraft.trim() || savingMsgEdit) return;
+    setSavingMsgEdit(true);
+    try {
+      await tableVM.editMessage(messageId, editMsgDraft);
+      setEditingMsgId(null);
+      setEditMsgDraft('');
+    } finally {
+      setSavingMsgEdit(false);
+    }
+  };
+
+  const maybePreemptOnTyping = (nextText: string) => {
+    if (userRole === 'spectator' || !nextText.trim()) return;
+    if (!freeChatRunning && activeWorkingAgents.length === 0 && !isBusy) return;
+    const now = Date.now();
+    if (now - lastPreemptAtRef.current < 2500) return;
+    lastPreemptAtRef.current = now;
+    void tableVM.preemptChannel(currentChannel?.id);
+  };
+
+  const diceSkillPuppet = (() => {
+    if (userRole === 'human_kp' && diceSelectedActors.length === 1) {
+      return campaign.puppets.find((p) => p.name === diceSelectedActors[0]) || campaign.puppets[0];
+    }
+    const humanAg = campaign.agents.find((a) => a.kind === 'human_pl');
+    if (humanAg?.boundPuppetId) {
+      const bound = campaign.puppets.find((p) => p.id === humanAg.boundPuppetId);
+      if (bound) return bound;
+    }
+    return campaign.puppets.find((p) => p.roleType === 'pc') || campaign.puppets[0];
+  })();
+  const diceSkillEntries = Object.entries(diceSkillPuppet?.stateProjection?.skills || {}).filter(
+    ([, val]) => typeof val === 'number' && Number.isFinite(val)
+  );
+
+  const isCollapsed = Boolean(paneLayout?.isCollapsed);
+  const isMaximized = Boolean(paneLayout?.isMaximized);
+
   return (
-    <section className="pane pane-table" aria-label="玩家桌边聊天室">
+    <section
+      className={`pane pane-table ${isCollapsed ? 'is-collapsed' : ''} ${
+        isMaximized ? 'is-maximized' : ''
+      }`}
+      aria-label="玩家桌边聊天室"
+    >
       <header className="pane-header">
-        <div className="pane-title-group">
-          <h2 className="pane-title">玩家聊天室</h2>
-          {currentChannel && currentChannelNewIds.length > 0 && (
-            <div className="round-new-pill" role="status" aria-label={`当前轮新增 ${currentChannelNewIds.length} 条消息`}>
-              <button
-                type="button"
-                className="round-new-pill-jump"
-                onClick={jumpToFirstNewTableMsg}
-                title="点击定位到当前轮第一条新消息"
-              >
-                <span className="round-new-dot" aria-hidden="true" />
-                <span>本轮 +{currentChannelNewIds.length}</span>
-              </button>
-              <button
-                type="button"
-                className="round-new-pill-clear"
-                onClick={() => tableVM.clearRoundHighlights(currentChannel.id)}
-                title="清除本轮新消息高亮"
-                aria-label="清除本轮新消息高亮"
-              >
-                <X size={11} />
-              </button>
+        {isCollapsed ? (
+          <>
+            <PaneWindowControls layout={paneLayout} paneTitle="玩家聊天室" />
+            <h2
+              className="pane-title"
+              onClick={paneLayout?.onToggleCollapse}
+              style={{ cursor: 'pointer' }}
+              title="点击展开玩家聊天室"
+            >
+              玩家聊天室
+            </h2>
+          </>
+        ) : (
+          <>
+            <div className="pane-title-group">
+              <h2 className="pane-title">玩家聊天室</h2>
+              {currentChannel && currentChannelNewIds.length > 0 && (
+                <div className="round-new-pill" role="status" aria-label={`当前轮新增 ${currentChannelNewIds.length} 条消息`}>
+                  <button
+                    type="button"
+                    className="round-new-pill-jump"
+                    onClick={jumpToFirstNewTableMsg}
+                    title="点击定位到当前轮第一条新消息"
+                  >
+                    <span className="round-new-dot" aria-hidden="true" />
+                    <span>本轮 +{currentChannelNewIds.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="round-new-pill-clear"
+                    onClick={() => tableVM.clearRoundHighlights(currentChannel.id)}
+                    title="清除本轮新消息高亮"
+                    aria-label="清除本轮新消息高亮"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              )}
             </div>
-          )}
-        </div>
-        <button
-          type="button"
-          className="btn-quiet"
-          onClick={openChannelModal}
-          title="拉一对一私聊或自定义多人分队群聊"
-        >
-          <Plus size={14} />
-          拉私聊 / 群聊
-        </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn-quiet"
+                onClick={openChannelModal}
+                title="拉一对一私聊或自定义多人分队群聊"
+              >
+                <Plus size={14} />
+                拉私聊 / 群聊
+              </button>
+              <PaneWindowControls layout={paneLayout} paneTitle="玩家聊天室" />
+            </div>
+          </>
+        )}
       </header>
 
       <div className="canvas-tabs" role="tablist" aria-label="聊天室频道">
@@ -878,7 +969,62 @@ export const TablePane: React.FC = () => {
                         </span>
                         {msg.roleHint && <span className="ooc-role-note">{msg.roleHint}</span>}
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {userRole !== 'spectator' && !msg.id.startsWith('ooc-opt-') && (
+                          <span className="lg-msg-actions" role="group" aria-label="消息微调操作">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMsgId(msg.id);
+                                setEditMsgDraft(msg.body || '');
+                                setConfirmTruncateMsgId(null);
+                              }}
+                              title="行内微调此条消息内容"
+                            >
+                              <Pencil size={11} />
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              className="is-danger"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setConfirmTruncateMsgId(null);
+                                void tableVM.deleteMessage(msg.id, 'single');
+                              }}
+                              title="删除此条消息"
+                            >
+                              <Trash2 size={11} />
+                              删除
+                            </button>
+                            {confirmTruncateMsgId === msg.id ? (
+                              <button
+                                type="button"
+                                className="is-danger"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setConfirmTruncateMsgId(null);
+                                  void tableVM.deleteMessage(msg.id, 'truncate');
+                                }}
+                                title="再次点击确认从此条截断并删除后续本频道消息"
+                              >
+                                <Scissors size={11} />
+                                确认截断?
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="is-danger"
+                                disabled={isBusy}
+                                onClick={() => setConfirmTruncateMsgId(msg.id)}
+                                title="从此条起截断并删除本频道后续消息（需二次点击确认）"
+                              >
+                                <Scissors size={11} />
+                                从此截断
+                              </button>
+                            )}
+                          </span>
+                        )}
                         {campaign.widgets.length > 0 && userRole !== 'spectator' && (
                           <button
                             type="button"
@@ -944,18 +1090,52 @@ export const TablePane: React.FC = () => {
                       </div>
                     )}
 
-                    {msg.body && (
-                      <RichMarkdown
-                        content={msg.body}
-                        variant="table"
-                        stripLegacyProtocolTags
-                        assets={campaign.assets}
-                        className={`ooc-body ${
-                          msg.failed || msg.body.startsWith('【真实模型调用失败')
-                            ? 'is-failed-body'
-                            : ''
-                        }`}
-                      />
+                    {editingMsgId === msg.id ? (
+                      <div className="lg-inline-editor">
+                        <textarea
+                          value={editMsgDraft}
+                          onChange={(e) => setEditMsgDraft(e.target.value)}
+                          rows={3}
+                          aria-label="编辑桌边消息内容"
+                          autoFocus
+                        />
+                        <div className="lg-inline-editor-actions">
+                          <button
+                            type="button"
+                            className="btn-quiet"
+                            disabled={savingMsgEdit}
+                            onClick={() => {
+                              setEditingMsgId(null);
+                              setEditMsgDraft('');
+                            }}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={savingMsgEdit || !editMsgDraft.trim()}
+                            onClick={() => void handleSaveMessageEdit(msg.id)}
+                          >
+                            <Check size={13} />
+                            {savingMsgEdit ? '保存中...' : '保存修改'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      msg.body && (
+                        <RichMarkdown
+                          content={msg.body}
+                          variant="table"
+                          stripLegacyProtocolTags
+                          assets={campaign.assets}
+                          className={`ooc-body ${
+                            msg.failed || msg.body.startsWith('【真实模型调用失败')
+                              ? 'is-failed-body'
+                              : ''
+                          }`}
+                        />
+                      )
                     )}
 
                     {(msg.failed || msg.body.startsWith('【真实模型调用失败')) &&
@@ -1181,6 +1361,55 @@ export const TablePane: React.FC = () => {
                         </button>
                       </div>
                     )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+
+          {activeChannelStreams.map((stream) => {
+            const ag = campaign.agents.find((a) => a.id === stream.speakerId);
+            const avatarUrl = stream.speakerAvatarUrl || ag?.avatarUrl;
+            return (
+              <article
+                key={`table-stream-${stream.streamId}`}
+                className="ooc-msg is-streaming-entry"
+                aria-live="polite"
+              >
+                <div className="stage-entry-row">
+                  {avatarUrl && (
+                    <img
+                      className="avatar-img avatar-sm avatar-working-ring"
+                      src={avatarUrl}
+                      alt={stream.speakerName}
+                    />
+                  )}
+                  <div className="stage-entry-main">
+                    <div className="ooc-msg-head">
+                      <div className="ooc-author-wrap">
+                        <span
+                          className={`ooc-author ${stream.speakerKind === 'kp' ? 'is-kp' : ''}`}
+                        >
+                          {stream.speakerName}
+                        </span>
+                        <span className="lg-stream-badge">实时生成中</span>
+                      </div>
+                      <span className="ooc-time tabular">{stream.timestamp}</span>
+                    </div>
+                    <div className="ooc-body-streaming">
+                      {stream.fullText ? (
+                        <RichMarkdown
+                          content={stream.fullText}
+                          variant="table"
+                          stripLegacyProtocolTags
+                          assets={campaign.assets}
+                          className="ooc-body"
+                        />
+                      ) : (
+                        <span className="stage-speaker-meta">正在组织发言…</span>
+                      )}
+                      <span className="lg-stream-caret" aria-hidden="true" />
+                    </div>
                   </div>
                 </div>
               </article>
@@ -1465,6 +1694,31 @@ export const TablePane: React.FC = () => {
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            {diceSkillEntries.length > 0 && (
+              <div className="dice-bar-row">
+                <span className="stage-speaker-meta">
+                  「{diceSkillPuppet?.name}」卡面技能（一键填表）：
+                </span>
+                <div className="lg-skill-chips" role="group" aria-label="角色卡技能快选">
+                  {diceSkillEntries.map(([skillName, skillVal]) => (
+                    <button
+                      key={skillName}
+                      type="button"
+                      className={`lg-skill-chip ${diceSkill === skillName ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setDiceSkill(skillName);
+                        setDiceTarget(skillVal);
+                      }}
+                      title={`一键填入技能「${skillName}」目标值 ${skillVal}`}
+                    >
+                      <span>{skillName}</span>
+                      <span className="tabular">{skillVal}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -1775,8 +2029,10 @@ export const TablePane: React.FC = () => {
               rows={2}
               value={draft}
               onChange={(e) => {
-                setDraft(e.target.value);
-                setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                const nextVal = e.target.value;
+                setDraft(nextVal);
+                setCursorPos(e.target.selectionStart ?? nextVal.length);
+                maybePreemptOnTyping(nextVal);
               }}
               onPaste={handleComposerPaste}
               onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}

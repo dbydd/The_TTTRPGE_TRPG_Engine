@@ -3,6 +3,7 @@ export type GamePhase = 'ooc_discuss' | 'check_resolve' | 'stage_act' | 'free_ba
 export type PuppetControlMode = 'director' | 'manual' | 'auto';
 export type StagePlayMode = 'single' | 'multi_4' | 'multi_8' | 'continuous';
 export type CanvasTabId = string;
+export const WORLD_BOX_TAB_ID = '__worldbox__';
 export type MobileTabId = 'stage' | 'table' | 'canvas';
 export type LoreLayer = 'L1_public' | 'L2_discovered' | 'L3_puppet' | 'L4_kp_secret';
 export type ExportFormat = 'novel' | 'screenplay' | 'full_md' | 'json';
@@ -98,11 +99,15 @@ export interface LLMProtocolKnobs {
 
 export interface PuppetLLMConfig extends LLMProtocolKnobs {
   liveEnabled: boolean;
+  runMode?: 'llm_api' | 'acp';
   api?: ModelApiProtocol;
   baseUrl: string;
   apiKey: string;
   model: string;
   temperature: number;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModeId?: string;
 }
 
 export type DiceRulesetId = 'graded_8tier' | 'coc7_classic' | 'pf2e_4tier';
@@ -165,12 +170,15 @@ export interface PuppetCard {
 }
 
 export interface AgentLLMConfig extends LLMProtocolKnobs {
-  mode: 'demo' | 'openai_live' | 'pi_cli_live';
+  mode: 'demo' | 'openai_live' | 'pi_cli_live' | 'acp_live';
   api?: ModelApiProtocol;
   baseUrl: string;
   apiKey: string;
   model: string;
   temperature: number;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModeId?: string;
   fallbackApi?: ModelApiProtocol;
   fallbackBaseUrl?: string;
   fallbackApiKey?: string;
@@ -284,6 +292,22 @@ export interface StageEntry {
   triggeredLoreIds: string[];
   modelUsed: string;
   location: string;
+  presentPuppetIds?: string[];
+}
+
+export interface LiveTextStreamEvent {
+  streamType: 'stage' | 'table';
+  streamId: string;
+  channelId?: string;
+  speakerId: string;
+  speakerName: string;
+  speakerKind: 'narrator' | 'pc' | 'npc' | 'kp' | 'ai_pl';
+  speakerAvatarUrl?: string;
+  presentPuppetIds?: string[];
+  delta?: string;
+  fullText: string;
+  done: boolean;
+  timestamp: string;
 }
 
 export interface ToolTraceStep {
@@ -479,6 +503,7 @@ export interface WidgetTemplateMeta {
   icon: 'scroll' | 'check-square' | 'clock' | 'map' | 'edit' | 'code';
   author: string;
   description: string;
+  isCustomTemplate?: boolean;
 }
 
 export interface BridgeLogItem {
@@ -538,18 +563,62 @@ export interface SystemOneConfig {
   maxCascadeDepth?: number;
 }
 
+export interface AcpPresetItem {
+  id: string;
+  label: string;
+  command: string;
+  args: string[];
+  available: boolean;
+}
+
+export interface AcpProbeResponse {
+  ok: boolean;
+  command: string;
+  args: string[];
+  agentInfo?: { name: string; title?: string; version?: string };
+  models: Array<{ value: string; name: string; description?: string }>;
+  currentModel?: string;
+  modes: Array<{ value: string; name: string; description?: string }>;
+  currentMode?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface QuickStartConfigPayload {
+  connectionKind: 'llm_api' | 'acp';
+  providerName: string;
+  baseUrl: string;
+  apiKey: string;
+  api: ModelApiProtocol;
+  primaryModel: string;
+  puppetModel: string;
+  purePlLock: boolean;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModeId?: string;
+}
+
 export interface ModelRoutingConfig {
   providers?: ModelProviderConfig[];
   puppetLiveEnabled: boolean;
+  puppetRunMode?: 'llm_api' | 'acp';
   puppetApi?: ModelApiProtocol;
   puppetBaseUrl: string;
   puppetApiKey: string;
   puppetModel: string;
-  agentMode: 'demo' | 'magpie_live' | 'pi_cli_live';
+  puppetAcpCommand?: string;
+  puppetAcpArgs?: string[];
+  puppetAcpModel?: string;
+  puppetAcpModeId?: string;
+  agentMode: 'demo' | 'magpie_live' | 'pi_cli_live' | 'acp_live';
   agentApi?: ModelApiProtocol;
   agentBaseUrl: string;
   agentApiKey: string;
   agentModel: string;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpModel?: string;
+  acpModeId?: string;
   fallbackApi?: ModelApiProtocol;
   fallbackBaseUrl?: string;
   fallbackApiKey?: string;
@@ -659,6 +728,7 @@ export interface CampaignSnapshot {
   subtitle: string;
   currentLocation: string;
   currentTime: string;
+  presentPuppetIds?: string[];
   clockProgress: number;
   phase: GamePhase;
   channels: ChatChannel[];
@@ -681,6 +751,7 @@ export interface CampaignSnapshot {
   humanControlMode?: PuppetControlMode;
   diceRuleset?: DiceRulesetId;
   sceneBackdrop?: SceneBackdropConfig | null;
+  worldBox?: WorldBoxView;
 }
 
 /* ============================================================================
@@ -872,3 +943,287 @@ export interface AgentPiInspection {
       | { enabled: false };
   };
 }
+
+/* ============================================================================
+   WorldBox Live MCP Bridge & Cangming Overlay Contracts
+   ============================================================================ */
+
+export type WorldBoxVisibility = 'public' | 'discovered' | 'kp_only';
+export type WorldBoxBindingRole = 'named_npc' | 'population' | 'wildlife' | 'city' | 'kingdom';
+export type WorldBoxMatchConfidence = 'exact_id' | 'spawn_anchor' | 'region_proxy' | 'campaign_only';
+export type WorldBoxConnectionStatus = 'disconnected' | 'connecting' | 'ready' | 'error';
+
+export interface WorldBoxRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface WorldBoxPoint {
+  x: number;
+  y: number;
+}
+
+export interface WorldBoxTerrainOp {
+  op: 'disc';
+  tile?: string;
+  topId?: string;
+  x: number;
+  y: number;
+  r: number;
+  note?: string;
+}
+
+export interface WorldBoxMapOpsPayload {
+  revision: string | null;
+  width: number;
+  height: number;
+  ops: WorldBoxTerrainOp[];
+}
+
+export interface WorldBoxWorldState {
+  width: number;
+  height: number;
+  seed?: string | number | null;
+  tick: number;
+  paused: boolean;
+  populationAlive: number;
+  populationTotal?: number;
+  kingdomsAlive: number;
+  citiesAlive: number;
+  speedId?: string;
+}
+
+export interface WorldBoxUiState {
+  windowActive: boolean;
+  currentWindow: string | null;
+  configPaused: boolean;
+  effectivePaused: boolean;
+  worldLoading: boolean;
+}
+
+export interface WorldBoxKingdom {
+  id: number;
+  name: string;
+  race?: string;
+  kingName?: string | null;
+  capitalCityId?: number | null;
+  citiesCount: number;
+  unitsCount: number;
+}
+
+export interface WorldBoxCity {
+  id: number;
+  name: string;
+  kingdomId: number | null;
+  kingdomName?: string | null;
+  leaderName?: string | null;
+  buildingCount: number;
+  unitCount: number;
+}
+
+export interface WorldBoxEffectiveRegion {
+  id: string;
+  name: string;
+  kind: string;
+  rect: WorldBoxRect;
+  defaultVisibility: WorldBoxVisibility;
+  visibility: WorldBoxVisibility;
+  revealedTo: string[];
+  overlayTags?: string[];
+  description?: string;
+  notes?: string;
+  sampledActors?: number;
+}
+
+export interface WorldBoxEffectiveLandmark {
+  id: string;
+  name: string;
+  regionId: string;
+  x: number;
+  y: number;
+  kind: string;
+  defaultVisibility: WorldBoxVisibility;
+  visibility: WorldBoxVisibility;
+  revealedTo: string[];
+  description?: string;
+}
+
+export interface WorldBoxEntityBinding {
+  bindingId: string;
+  spawnKey?: string;
+  role: WorldBoxBindingRole;
+  displayName: string;
+  semanticFaction?: string;
+  assetId?: string;
+  campaignEntityId?: string;
+  externalId?: string | number | null;
+  externalCityId?: number | null;
+  externalKingdomId?: number | null;
+  spawnCoord?: WorldBoxPoint;
+  lastKnownCoord?: WorldBoxPoint;
+  regionId?: string;
+  spawnTick?: number;
+  status: 'alive' | 'missing' | 'dead' | 'campaign_only';
+  matchConfidence: WorldBoxMatchConfidence;
+  spotlightLocked: boolean;
+  visibility: WorldBoxVisibility;
+  revealedTo: string[];
+  overlayTags: string[];
+  notes?: string;
+}
+
+export interface WorldBoxChronicleEntry {
+  id: string;
+  tick: number;
+  timestamp: string;
+  kind: string;
+  title: string;
+  detail: string;
+  regionId?: string;
+  visibility: WorldBoxVisibility;
+  revealedTo: string[];
+}
+
+export interface WorldBoxCheckpointBinding {
+  name: string;
+  slotOrPath: string;
+  tick: number;
+  savedAt: string;
+  mapDimensions: { width: number; height: number } | null;
+  bindingCount: number;
+}
+
+export interface WorldBoxOverlayRulesState {
+  calendar: string;
+  eraTags: string[];
+  activeConditions: string[];
+  notes: string[];
+}
+
+export interface WorldBoxScreenshotFrame {
+  mimeType: string;
+  dataBase64: string;
+  width?: number;
+  height?: number;
+  capturedAt: string;
+  tick: number;
+}
+
+export interface WorldBoxScreenshotMeta {
+  available: boolean;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  capturedAt?: string;
+  tick?: number;
+}
+
+export interface WorldBoxBuildProgress {
+  running: boolean;
+  phase: 'idle' | 'generating' | 'painting' | 'powers' | 'spawning' | 'saving' | 'done' | 'error';
+  completedOps: number;
+  totalOps: number;
+  allocatedSlot?: string;
+  message?: string;
+}
+
+export interface WorldBoxKpView {
+  perspective: 'kp';
+  initialized: boolean;
+  connectionStatus: WorldBoxConnectionStatus;
+  readOnlyMode: boolean;
+  lastError: string | null;
+  title: string;
+  blueprintPath: string | null;
+  activeSlot: string | null;
+  activeSavePath: string | null;
+  protectedSlots: string[];
+  tick: number;
+  paused: boolean;
+  speedId: string | null;
+  mapDimensions: { width: number; height: number } | null;
+  uiState: WorldBoxUiState | null;
+  worldState: WorldBoxWorldState | null;
+  kingdoms: WorldBoxKingdom[];
+  cities: WorldBoxCity[];
+  speeds: string[];
+  terrainOpCount: number;
+  terrainRevision: string | null;
+  regions: WorldBoxEffectiveRegion[];
+  landmarks: WorldBoxEffectiveLandmark[];
+  bindings: WorldBoxEntityBinding[];
+  overlayRules: WorldBoxOverlayRulesState;
+  chronicle: WorldBoxChronicleEntry[];
+  checkpoints: WorldBoxCheckpointBinding[];
+  screenshotMeta: WorldBoxScreenshotMeta;
+  buildProgress: WorldBoxBuildProgress;
+  lastSyncedAt: string | null;
+}
+
+export interface WorldBoxFogRegionView {
+  id: string;
+  name: string;
+  kind: string;
+  rect: WorldBoxRect;
+  visibility: 'public' | 'discovered';
+  overlayTags: string[];
+  description?: string;
+  sampledActors?: number;
+}
+
+export interface WorldBoxFogLandmarkView {
+  id: string;
+  name: string;
+  regionId: string;
+  x: number;
+  y: number;
+  kind: string;
+  description?: string;
+}
+
+export interface WorldBoxFogBindingView {
+  bindingId: string;
+  role: WorldBoxBindingRole;
+  displayName: string;
+  semanticFaction?: string;
+  regionId?: string;
+  lastKnownCoord?: WorldBoxPoint;
+  status: 'alive' | 'missing' | 'dead' | 'campaign_only';
+  overlayTags: string[];
+  spotlightLocked: boolean;
+}
+
+export interface WorldBoxFogChronicleView {
+  id: string;
+  tick: number;
+  timestamp: string;
+  kind: string;
+  title: string;
+  detail: string;
+  regionId?: string;
+}
+
+export interface WorldBoxFogView {
+  perspective: 'player' | 'spectator';
+  viewerId: string;
+  initialized: boolean;
+  connected: boolean;
+  title: string;
+  tick: number;
+  paused: boolean;
+  mapDimensions: { width: number; height: number } | null;
+  calendar: string;
+  eraTags: string[];
+  activeConditions: string[];
+  terrainOpCount: number;
+  terrainRevision: string | null;
+  visibleRegions: WorldBoxFogRegionView[];
+  visibleLandmarks: WorldBoxFogLandmarkView[];
+  visibleBindings: WorldBoxFogBindingView[];
+  visibleChronicle: WorldBoxFogChronicleView[];
+  lastSyncedAt: string | null;
+}
+
+export type WorldBoxView = WorldBoxKpView | WorldBoxFogView;

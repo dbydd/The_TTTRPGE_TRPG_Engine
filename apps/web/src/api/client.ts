@@ -1,4 +1,6 @@
 import type {
+  AcpPresetItem,
+  AcpProbeResponse,
   AgentContextFileItem,
   AgentLLMConfig,
   AgentPiInspection,
@@ -26,13 +28,20 @@ import type {
   SceneBackdropConfig,
   SharedAgentRef,
   SharedAgentSummary,
+  StageEntry,
   StickerItem,
   StorageSummary,
   TableImageAttachment,
+  TableMessage,
   UserRole,
   WidgetEventTarget,
   WidgetHostDispatchEvent,
   WidgetTemplateMeta,
+  WorldBoxChronicleEntry,
+  WorldBoxMapOpsPayload,
+  WorldBoxScreenshotFrame,
+  WorldBoxView,
+  WorldBoxVisibility,
 } from '../types/trpg';
 
 export interface PendingCheckRequestItem {
@@ -363,6 +372,34 @@ export const trpgApi = {
       body: JSON.stringify({ entryId }),
     }),
 
+  editStageEntry: (entryId: string, text: string) =>
+    apiJson<{ entry: StageEntry; campaign: CampaignSnapshot }>(
+      `/api/stage/entries/${encodeURIComponent(entryId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ text }),
+      }
+    ),
+
+  deleteStageEntry: (entryId: string, mode: 'single' | 'truncate' = 'single') =>
+    apiJson<{ deletedIds: string[]; campaign: CampaignSnapshot }>(
+      `/api/stage/entries/${encodeURIComponent(entryId)}?mode=${encodeURIComponent(mode)}`,
+      { method: 'DELETE' }
+    ),
+
+  updateStageScene: (patch: {
+    location?: string;
+    currentTime?: string;
+    presentPuppetIds?: string[] | null;
+  }) =>
+    apiJson<{
+      scene: { location: string; currentTime: string; presentPuppetIds?: string[] };
+      campaign: CampaignSnapshot;
+    }>('/api/stage/scene', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+
   getStickers: () =>
     apiJson<{ stickersDir: string; stickers: StickerItem[] }>('/api/stickers'),
 
@@ -419,6 +456,27 @@ export const trpgApi = {
     apiJson<{ campaign: CampaignSnapshot }>('/api/table/message', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  editTableMessage: (messageId: string, body: string) =>
+    apiJson<{ message: TableMessage; campaign: CampaignSnapshot }>(
+      `/api/table/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ body }),
+      }
+    ),
+
+  deleteTableMessage: (messageId: string, mode: 'single' | 'truncate' = 'single') =>
+    apiJson<{ deletedIds: string[]; campaign: CampaignSnapshot }>(
+      `/api/table/messages/${encodeURIComponent(messageId)}?mode=${encodeURIComponent(mode)}`,
+      { method: 'DELETE' }
+    ),
+
+  preemptTableChannel: (channelId?: string) =>
+    apiJson<{ ok: boolean; preempted: boolean }>('/api/table/preempt', {
+      method: 'POST',
+      body: JSON.stringify(channelId ? { channelId } : {}),
     }),
 
   requestChecks: (payload: {
@@ -724,7 +782,40 @@ export const trpgApi = {
     }),
 
   getWidgetTemplates: () =>
-    apiJson<{ templates: WidgetTemplateMeta[] }>('/api/widgets/templates'),
+    apiJson<{ templates: WidgetTemplateMeta[]; templatesDir?: string }>('/api/widget-templates'),
+
+  saveWidgetTemplate: (payload: {
+    widgetId?: string;
+    id?: string;
+    title?: string;
+    description?: string;
+    html?: string;
+  }) =>
+    apiJson<{ template: WidgetTemplateMeta; templates: WidgetTemplateMeta[] }>(
+      '/api/widget-templates',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteWidgetTemplate: (templateId: string) =>
+    apiJson<{ ok: boolean; deletedId: string; templates: WidgetTemplateMeta[] }>(
+      `/api/widget-templates/${encodeURIComponent(templateId)}`,
+      { method: 'DELETE' }
+    ),
+
+  healWidget: (
+    widgetId: string,
+    payload: { error: string; stack?: string; line?: number }
+  ) =>
+    apiJson<{ queued: boolean; widgetId: string }>(
+      `/api/widgets/${encodeURIComponent(widgetId)}/heal`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   installWidgetTemplate: (payload: {
     templateId: string;
@@ -898,6 +989,14 @@ export const trpgApi = {
 
   getModelCatalog: () => apiJson<ModelCatalogResponse>('/api/models/catalog'),
 
+  getAcpPresets: () => apiJson<{ ok: boolean; presets: AcpPresetItem[] }>('/api/acp/presets'),
+
+  probeAcp: (payload: { command: string; args?: string[]; authMethodId?: string }) =>
+    apiJson<AcpProbeResponse>('/api/acp/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   discoverModels: (extraProviders?: CustomProviderProbe[]) =>
     extraProviders && extraProviders.length > 0
       ? apiJson<ModelCatalogResponse>('/api/models/discover', {
@@ -1034,4 +1133,119 @@ export const trpgApi = {
         body: JSON.stringify(payload || {}),
       }
     ),
+
+  // ---- WorldBox Live MCP Bridge & Cangming Overlay ----
+  getWorldBox: (role?: UserRole) => {
+    const effective = role ?? activeViewerRole;
+    return apiJson<{ ok: boolean; worldBox: WorldBoxView }>(
+      `/api/worldbox?role=${encodeURIComponent(effective)}`
+    );
+  },
+
+  getWorldBoxMapOps: (role?: UserRole) => {
+    const effective = role ?? activeViewerRole;
+    return apiJson<{ ok: boolean } & WorldBoxMapOpsPayload>(
+      `/api/worldbox/map-ops?role=${encodeURIComponent(effective)}`
+    );
+  },
+
+  getWorldBoxScreenshot: (fresh = false) =>
+    apiJson<{ ok: boolean; screenshot: WorldBoxScreenshotFrame }>(
+      `/api/worldbox/screenshot?role=human_kp${fresh ? '&fresh=1' : ''}`
+    ),
+
+  connectWorldBox: (launchConfig?: Record<string, unknown>) =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView }>('/api/worldbox/connect', {
+      method: 'POST',
+      body: JSON.stringify(launchConfig ? { launchConfig } : {}),
+    }),
+
+  disconnectWorldBox: () =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView }>('/api/worldbox/disconnect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  probeWorldBox: () =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView }>('/api/worldbox/probe', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  syncWorldBox: (sampleRegions = false) =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView; newEvents: WorldBoxChronicleEntry[] }>(
+      '/api/worldbox/sync',
+      {
+        method: 'POST',
+        body: JSON.stringify({ force: true, sampleRegions }),
+      }
+    ),
+
+  controlWorldBox: (payload: {
+    action: 'pause' | 'resume' | 'set_speed' | 'dismiss_window';
+    speedId?: string;
+  }) =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView }>('/api/worldbox/control', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  executeWorldBoxAction: (payload: Record<string, unknown>) =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView; result: Record<string, unknown> }>(
+      '/api/worldbox/action',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  importWorldBoxBlueprint: (payload: { sourcePath?: string; blueprintJson?: unknown }) =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView }>('/api/worldbox/blueprint/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  buildWorldBoxBlueprint: (payload?: { preferredSlot?: string; dryRun?: boolean }) =>
+    apiJson<{
+      ok: boolean;
+      dryRun: boolean;
+      allocatedSlot: string;
+      savedPath: string | null;
+      stats: { terrainOps: number; powerOps: number; spawns: number; bindingsCreated: number };
+      worldBox: WorldBoxView;
+    }>('/api/worldbox/blueprint/build', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+
+  loadWorldBoxNativeArchive: (payload?: { archiveRelPath?: string; bindingsRelPath?: string }) =>
+    apiJson<{
+      ok: boolean;
+      archiveRelPath: string;
+      sha256: string;
+      bindingsAdopted: number;
+      worldBox: WorldBoxView;
+    }>('/api/worldbox/blueprint/load-archive', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+
+  saveOrLoadWorldBox: (payload: {
+    action: 'save' | 'load';
+    name?: string;
+    preferredSlot?: string;
+    checkpointName?: string;
+    pathOrSlot?: string;
+    isolatedCampaignFolder?: boolean;
+  }) =>
+    apiJson<{ ok: boolean; slotOrPath?: string; worldBox: WorldBoxView }>('/api/worldbox/saves', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  mutateWorldBoxOverlay: (payload: Record<string, unknown> & { action: string; visibility?: WorldBoxVisibility }) =>
+    apiJson<{ ok: boolean; worldBox: WorldBoxView }>('/api/worldbox/overlay', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
